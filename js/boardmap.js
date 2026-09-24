@@ -305,7 +305,7 @@ const BOARDS_MATRIX_URL = 'https://raw.githubusercontent.com/Shine-Bright-Meow/S
  * Parses the YAML matrix section via regex.
  */
 async function fetchWorkflowMap() {
-  const resp = await fetch(WORKFLOW_URL);
+  const resp = await fetch(WORKFLOW_URL, { cache: 'no-store' });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   const text = await resp.text();
   const map = {};
@@ -322,7 +322,7 @@ async function fetchWorkflowMap() {
  * Fetch board→filename mapping from jitingcn receiver workflow.yml.
  */
 async function fetchReceiverWorkflowMap() {
-  const resp = await fetch(RECEIVER_WORKFLOW_URL);
+  const resp = await fetch(RECEIVER_WORKFLOW_URL, { cache: 'no-store' });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   const text = await resp.text();
   const map = {};
@@ -340,7 +340,7 @@ async function fetchReceiverWorkflowMap() {
  * Returns { tracker: {…}, receiver: {…} }.
  */
 async function fetchBoardsMatrixMaps() {
-  const resp = await fetch(BOARDS_MATRIX_URL);
+  const resp = await fetch(BOARDS_MATRIX_URL, { cache: 'no-store' });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   const data = await resp.json();
   const tracker = {};

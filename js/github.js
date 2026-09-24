@@ -30,6 +30,20 @@ const CI_RUN_SOURCES = [
   { branch: CI_PRIMARY_BRANCH, event: 'workflow_dispatch' },
 ];
 
+// ── API Fetch ───────────────────────────────────────────────────────
+
+/**
+ * Fetch a GitHub API URL with the browser HTTP cache bypassed.
+ *
+ * GitHub answers API requests with `Cache-Control: private, max-age=60,
+ * s-maxage=60`, so a plain fetch() is served "from disk cache" for a minute
+ * and hides CI runs/releases pushed moments ago. `cache: 'no-store'` forces a
+ * network read and leaves no cache entry behind, so every lookup is fresh.
+ */
+function githubApiFetch(url) {
+  return fetch(url, { cache: 'no-store' });
+}
+
 // ── Proxy Detection ─────────────────────────────────────────────────
 
 /**
@@ -49,7 +63,7 @@ let _proxyAvailable = null;
 export async function isProxyAvailable() {
   if (_proxyAvailable !== null) return _proxyAvailable;
   try {
-    const resp = await fetch('/api/proxy', { method: 'GET' });
+    const resp = await fetch('/api/proxy', { method: 'GET', cache: 'no-store' });
     if (!resp.ok || !resp.headers.get('content-type')?.includes('application/json')) {
       _proxyAvailable = false;
       return false;
@@ -71,7 +85,7 @@ export async function isProxyAvailable() {
  * Returns: [{ tag, name, date, prerelease, assets: [{ name, size, downloadUrl, type }] }]
  */
 export async function fetchReleases() {
-  const resp = await fetch(`${TRACKER_API_BASE}/releases?per_page=20`);
+  const resp = await githubApiFetch(`${TRACKER_API_BASE}/releases?per_page=20`);
   if (!resp.ok) throw new Error(`GitHub API error: ${resp.status}`);
   const data = await resp.json();
 
@@ -114,7 +128,7 @@ async function fetchSuccessfulCIRuns(apiBase, minRunNumber) {
         status: 'success',
         per_page: String(CI_RUN_LIST_LIMIT),
       });
-      const resp = await fetch(`${apiBase}/actions/runs?${params}`);
+      const resp = await githubApiFetch(`${apiBase}/actions/runs?${params}`);
       if (!resp.ok) throw new Error(`GitHub API error: ${resp.status}`);
       const data = await resp.json();
       return data.workflow_runs || [];
@@ -156,7 +170,7 @@ export async function fetchCIRuns() {
  * Returns: [{ name, size, downloadUrl (nightly.link) }]
  */
 export async function fetchRunArtifacts(runId) {
-  const resp = await fetch(`${TRACKER_API_BASE}/actions/runs/${runId}/artifacts?per_page=100`);
+  const resp = await githubApiFetch(`${TRACKER_API_BASE}/actions/runs/${runId}/artifacts?per_page=100`);
   if (!resp.ok) throw new Error(`GitHub API error: ${resp.status}`);
   const data = await resp.json();
 
@@ -184,7 +198,7 @@ export async function fetchReceiverCIRuns() {
  * Returns: [{ name, size, downloadUrl (nightly.link) }]
  */
 export async function fetchReceiverRunArtifacts(runId) {
-  const resp = await fetch(`${RECEIVER_API_BASE}/actions/runs/${runId}/artifacts?per_page=100`);
+  const resp = await githubApiFetch(`${RECEIVER_API_BASE}/actions/runs/${runId}/artifacts?per_page=100`);
   if (!resp.ok) throw new Error(`GitHub API error: ${resp.status}`);
   const data = await resp.json();
 
