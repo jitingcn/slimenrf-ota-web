@@ -115,6 +115,11 @@ const STATIC_MAP = {
     'Tracker_Kawazu_JitingCat', // boards.matrix.json
   ],
 
+  // ── Miro ──────────────────────────────────────────────────────
+  'miro_uf2/nrf52833': [
+    'Miro_Tracker',  // workflow.yml
+  ],
+
   // ── NiNi ──────────────────────────────────────────────────────
   'nini_slimevr_mag_uf2/nrf52833': [
     'NiNi_SlimeVR_MAG',  // workflow.yml
@@ -135,15 +140,6 @@ const STATIC_MAP = {
   'slimenrf_r3/nrf52840/uf2': [
     'R3_Tracker',  // boards.matrix.json combined naming
   ],
-
-  // ── SlimeVR Mini (community) ──────────────────────────────────
-  'slimevrmini_p1_uf2/nrf52833': ['SlimevrMini_Tracker', 'SlimevrMini '],
-  'slimevrmini_p2_uf2/nrf52833': ['SlimevrMini2_Tracker', 'SlimevrMini2'],
-  'slimevrmini_p3r6_uf2/nrf52833': ['SlimevrMini3_R6'],
-  'slimevrmini_p3r7_uf2/nrf52833': ['SlimevrMini3_R7'],
-  'slimevrmini_p4_uf2/nrf52833': ['SlimevrMini4_Tracker', 'SlimevrMini4 '],
-  'slimevrmini_p4r9_uf2/nrf52833': ['SlimevrMini4R9'],
-  'slimevrmini_p4r11_uf2/nrf52833': ['SlimevrMini4R11'],
 };
 
 // ── Static Receiver Map ────────────────────────────────────────────
