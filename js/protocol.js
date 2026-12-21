@@ -34,6 +34,9 @@ export const OTA_STATUS_SIZE_ERROR     = 0x13;
 export const OTA_STATUS_SEQ_ERROR      = 0x14;
 export const OTA_STATUS_TIMEOUT        = 0x15;
 
+export const OTA_BEGIN_DETAIL_DIRECT_REQUIRED = 1;
+export const OTA_BEGIN_DETAIL_BUSY = 2;
+
 export const STATUS_NAMES = {
   [OTA_STATUS_IDLE]:           'Idle',
   [OTA_STATUS_READY]:          'Ready',
@@ -58,6 +61,7 @@ export const TERMINAL_STATUSES = new Set([
   OTA_STATUS_BOARD_MISMATCH,
   OTA_STATUS_SIZE_ERROR,
   OTA_STATUS_FLASH_ERROR,
+  OTA_STATUS_SEQ_ERROR,
 ]);
 
 // ── Protocol Constants ──────────────────────────────────────────────
@@ -70,7 +74,7 @@ export const MAX_IN_FLIGHT        = RING_BUFFER_SIZE - 16; // 111
 export const BURST_SIZE           = 48;
 export const RECEIVER_OTA_ID      = 0xFE; // tracker_id for receiver self-OTA
 
-const BL_TYPES = { 0: 'none', 1: 'adafruit_uf2', 2: 'nrf5_opendfu' };
+const BL_TYPES = { 0: 'none', 1: 'adafruit_uf2', 2: 'nrf5_opendfu', 3: 'mcuboot' };
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
@@ -126,7 +130,7 @@ export function buildActivate(trackerId) {
   return pkt;
 }
 
-export function buildAbort(trackerId = 0xff) {
+export function buildAbort(trackerId) {
   const pkt = new Uint8Array(REPORT_SIZE);
   pkt[0] = HID_OTA_ABORT;
   pkt[1] = trackerId;
@@ -156,33 +160,39 @@ export function parseStatus(report) {
     nextSeq:      dv.getUint16(3, false),  // BE
     bytesWritten: dv.getUint32(5, true),   // LE
     ringCount:    report[9],
+    beginDetail:  report[11] ?? 0,
   };
 }
 
 /**
- * Reassemble 6 FW_INFO chunks (each 16-byte sub-report) into firmware info.
+ * Reassemble FW_INFO sub-reports (chunks 0–4 required, optional chunk 5 carries UF2 version).
  *
- * Layout of the 66-byte info block:
+ * Layout of the 66–71 byte info block:
  *   [2]     major
  *   [3]     minor
  *   [4]     patch
  *   [5–8]   build_datetime  (32-bit BE, FAT-style packed)
  *   [9–12]  firmware_size   (LE)
- *   [13]    bootloader_type (0=none, 1=adafruit_uf2, 2=nrf5_opendfu)
+ *   [13]    bootloader_type (0=none, 1=adafruit_uf2, 2=nrf5_opendfu, 3=mcuboot)
  *   [14]    ota_protocol_version
  *   [15–62] board_target    (null-terminated UTF-8)
  *   [63–64] flash_base >> 12 (BE)
+ *   [65]    crc8_ccitt
+ *   [67–70] optional tagged UF2 bootloader version: [0xB1, maj, min, pat]
  */
 export function parseFwInfo(chunks) {
-  const info = new Uint8Array(66);
-  for (const c of chunks) {
-    if (c.length < 3 || c[0] !== HID_OTA_FW_INFO) continue;
-    const idx = c[2];
-    if (idx > 5) continue;
+  const info = new Uint8Array(71);
+  let seen = 0;
+  for (const chunk of chunks) {
+    if (chunk?.length !== 16 || chunk[0] !== HID_OTA_FW_INFO) continue;
+    const idx = chunk[2];
+    if (idx > 5 || (seen & (1 << idx))) continue;
     const off = 2 + idx * 13;
-    const len = Math.min(13, 66 - off);
-    if (len > 0) info.set(c.slice(3, 3 + len), off);
+    const len = Math.min(13, info.length - off);
+    info.set(chunk.subarray(3, 3 + len), off);
+    seen |= 1 << idx;
   }
+  if ((seen & 0b11111) !== 0b11111 || info[15] === 0) return null;
 
   const dv  = new DataView(info.buffer);
   const dt  = dv.getUint32(5, false); // BE
@@ -201,13 +211,17 @@ export function parseFwInfo(chunks) {
     if (info[i] === 0) { boardEnd = i; break; }
   }
 
-  return {
+  const parsed = {
     version:         `${info[2]}.${info[3]}.${info[4]}`,
     buildDate:       `${year}-${pad(month)}-${pad(day)} ${pad(hour)}:${pad(minute)}:${pad(second)}`,
     firmwareSize:    dv.getUint32(9, true), // LE
     bootloader:      BL_TYPES[info[13]] ?? `unknown(${info[13]})`,
     protocolVersion: info[14],
-    boardTarget:     textDecoder.decode(info.slice(15, boardEnd)),
+    boardTarget:     textDecoder.decode(info.subarray(15, boardEnd)),
     flashBase:       dv.getUint16(63, false) << 12, // BE, page-aligned
   };
+  if (info[67] === 0xB1) {
+    parsed.bootloaderVersion = `${info[68]}.${info[69]}.${info[70]}`;
+  }
+  return parsed;
 }

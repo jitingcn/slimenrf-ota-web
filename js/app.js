@@ -4,19 +4,22 @@ import Alpine from 'alpinejs';
 import { OTASession } from './ota.js';
 import { parseUF2 } from './uf2.js';
 import { parseHex } from './hex.js';
-import { buildAbort, VID, PID, OTA_DATA_MAX_PAYLOAD, RECEIVER_OTA_ID } from './protocol.js';
+import { VID, PID, OTA_DATA_MAX_PAYLOAD, RECEIVER_OTA_ID } from './protocol.js';
 import {
+  bootloaderSpecForTarget,
+  compareBootloaderTarget,
   compareFirmwareTarget,
   detectFirmwareIdentity,
   firmwareTargetKey,
   matchBoardTarget,
+  matchBootloaderAssetBoard,
   matchReceiverBoardTarget,
   refreshOnlineMaps,
 } from './boardmap.js';
 import { isDeveloperMode } from './dev-mode.js';
 import { requestConsoleDfu } from './console-dfu.js';
 import {
-  fetchReleases, fetchCIRuns, fetchRunArtifacts,
+  fetchReleases, fetchBootloaderReleases, fetchCIRuns, fetchRunArtifacts,
   fetchReceiverCIRuns, fetchReceiverRunArtifacts,
   downloadArtifact, downloadReleaseAsset, openDownloadUrl,
   extractUF2FromZip, isProxyAvailable, formatDate, formatSize,
@@ -72,27 +75,29 @@ Alpine.data('otaApp', () => ({
   scanning: false,
   trackers: {},         // { [tid]: { addr, online, info } }
   selectedTrackers: {}, // { [tid]: boolean }
-  queryingTrackers: {}, // { [tid]: boolean } — currently querying firmware info
+  queryingTrackers: {}, // { [tid]: symbol } — pending firmware info query
   trackerTps: {},       // { [tid]: number } — packets per second
   _packetCounts: {},    // internal per-second counters
   _lastSeen: {},        // { [tid]: timestamp }
   _monitorHandler: null,
   _tpsInterval: null,
-  _infoQueue: [],       // trackers needing info query
 
   // ── Firmware state ──────────────────────────────────────────
+  updateMode: 'application', // 'application' | 'bootloader'
   firmwareFiles: [],     // [{ id, file, raw, parsed, identity }]
   firmwareMapping: {},   // { ["role:boardTarget"]: firmwareFileId }
   _nextFwId: 1,
   _activeFirmware: null, // firmware being flashed (for progress display)
 
   // ── GitHub download state ──────────────────────────────────
-  ghTab: 'releases',          // 'releases' | 'ci' | 'receiver-ci'
+  ghTab: 'releases',          // 'releases' | 'bootloaders' | 'ci' | 'receiver-ci'
   ghExpanded: false,
   ghLoading: false,
   ghReleases: [],             // [{ tag, name, date, assets }]
   ghSelectedRelease: null,    // tag string
   ghReleaseFilter: 'tracker', // 'tracker' | 'receiver' | 'all'
+  ghBootloaderReleases: [],   // [{ tag, name, date, assets }]
+  ghSelectedBootloaderRelease: null,
   ghCIRuns: [],               // [{ id, number, title, date, sha }]
   ghSelectedRun: null,        // run id
   ghRunArtifacts: [],         // [{ name, size, downloadUrl }]
@@ -113,6 +118,7 @@ Alpine.data('otaApp', () => ({
   batchInfo: { current: 0, total: 0, trackerIds: [] },
   updateSuccess: null,   // true/false/null
   _updateDismissTimer: null,
+  _autoRescanTimer: null,
   updateConfirmation: null,
 
   // ── Receiver OTA state ──────────────────────────────────────
@@ -120,6 +126,7 @@ Alpine.data('otaApp', () => ({
   receiverInfoQueried: false,   // whether receiver info has been queried
   queryingReceiver: false,      // currently querying receiver info
   receiverUpdating: false,      // receiver OTA in progress
+  receiverUpdateResult: null,
   enteringDfu: false,           // sending DFU command via serial
 
   // ── Session ─────────────────────────────────────────────────
@@ -224,8 +231,13 @@ Alpine.data('otaApp', () => ({
       .sort((a, b) => a - b);
   },
 
+  get modeFirmwareFiles() {
+    const wantBl = this.updateMode === 'bootloader';
+    return this.firmwareFiles.filter((fw) => Boolean(fw.parsed?.isBootloader) === wantBl);
+  },
+
   get canUpdate() {
-    if (!this.connected || this.firmwareFiles.length === 0 || this.updating) return false;
+    if (!this.connected || this.modeFirmwareFiles.length === 0 || this.updating) return false;
 
     const targets = this.selectedUpdateTargets;
     if (targets.length === 0) return false;
@@ -283,7 +295,7 @@ Alpine.data('otaApp', () => ({
     return [...targets.values()];
   },
   get showMapping() {
-    return this.updateTargets.length > 0 && this.firmwareFiles.length > 0;
+    return this.updateTargets.length > 0 && this.modeFirmwareFiles.length > 0;
   },
 
   get allMapped() {
@@ -441,9 +453,9 @@ Alpine.data('otaApp', () => ({
 
   /** Connect to a specific paired device (from custom picker). */
   async connectDevice(device) {
-    if (this.connecting) return;
-    if (this.connected) await this.disconnect();
+    if (this.connecting || this.updating) return;
     this.connecting = true;
+    if (this.connected) await this.disconnect();
     try {
       await this._openDevice(device);
     } catch (e) {
@@ -480,9 +492,12 @@ Alpine.data('otaApp', () => ({
 
   async _openDevice(device) {
     if (!device.opened) await device.open();
+    this._stopMonitoring();
     this.selectedDevice = device;
     this.connected = true;
     this._session?.destroy();
+    // Process pairing announcements before resolving info in the same HID frame.
+    this._startMonitoring();
     this._session = new OTASession(device, {
       onLog:           (msg) => this.log(msg),
       onProgress:      (p) => { this.progress = p; },
@@ -491,25 +506,21 @@ Alpine.data('otaApp', () => ({
       onBatchInfo:     (b) => { this.batchInfo = b; },
     });
     this.log(`✓ Connected: ${this.deviceLabel(device)}`);
-    await this.scan();
-    this._startMonitoring();
-    // Auto-query receiver info (non-blocking)
+    this.scan();
     this.queryReceiverInfo();
   },
 
   async disconnect() {
     if (this.updating) return;
+    const device = this.selectedDevice;
     this._stopMonitoring();
     this._session?.destroy();
     this._session = null;
-    if (this.selectedDevice?.opened) {
-      try { await this.selectedDevice.close(); } catch {}
-    }
     this.selectedDevice = null;
     this.connected = false;
-    this.trackers = {};
-    this.selectedTrackers = {};
-    this.trackerTps = {};
+    if (device?.opened) {
+      try { await device.close(); } catch {}
+    }
     this.log('Disconnected.');
   },
 
@@ -523,8 +534,8 @@ Alpine.data('otaApp', () => ({
     this._lastSeen = {};
 
     this._monitorHandler = (event) => {
-      const dv = event.data;
-      const buf = new Uint8Array(dv.buffer.slice(dv.byteOffset, dv.byteOffset + dv.byteLength));
+      const { buffer, byteOffset, byteLength } = event.data;
+      const buf = new Uint8Array(buffer, byteOffset, Math.min(byteLength, 64));
       const now = Date.now();
 
       for (let off = 0; off < Math.min(buf.length, 64); off += 16) {
@@ -534,12 +545,16 @@ Alpine.data('otaApp', () => ({
         const tid = sub[1];
         if (tid >= 64) continue;
 
-        if (pktType === 0xff) {
-          // Address registration — tracker exists (possibly offline)
-          if (!this.trackers[tid]) {
-            const addr = Array.from(sub.slice(2, 8)).reverse()
-              .map((b) => b.toString(16).padStart(2, '0').toUpperCase()).join('');
+        if (pktType === 0xff && sub.length >= 8) {
+          const addr = Array.from(sub.subarray(2, 8)).reverse()
+            .map((b) => b.toString(16).padStart(2, '0').toUpperCase()).join('');
+          const tracker = this.trackers[tid];
+          if (!tracker || (tracker.addr && tracker.addr !== addr)) {
             this.trackers[tid] = { addr, online: false, info: null };
+            delete this.selectedTrackers[tid];
+            delete this.queryingTrackers[tid];
+          } else if (!tracker.addr) {
+            tracker.addr = addr;
           }
         } else if (pktType > 0 && pktType < 0xf0) {
           // Active data packet — tracker is online
@@ -549,11 +564,10 @@ Alpine.data('otaApp', () => ({
           if (!this.trackers[tid]) {
             this.trackers[tid] = { addr: '', online: true, info: null };
           } else if (!this.trackers[tid].online) {
-            this.trackers[tid] = { ...this.trackers[tid], online: true };
+            this.trackers[tid].online = true;
             this.log(`Tracker ${tid} came online`);
-            // Auto-query info only if we don't have cached info
-            if (!this.updating && !this.trackers[tid].info) {
-              setTimeout(() => this._enqueueInfoQuery(tid), 1000);
+            if (!this.scanning && !this.trackers[tid].info) {
+              this._queryTrackerInfo(tid, { autoSelect: true });
             }
           }
         }
@@ -577,7 +591,7 @@ Alpine.data('otaApp', () => ({
         // Check offline timeout
         if (this.trackers[tid]?.online && this._lastSeen[tid] &&
             now - this._lastSeen[tid] > OFFLINE_TIMEOUT) {
-          this.trackers[tid] = { ...this.trackers[tid], online: false };
+          this.trackers[tid].online = false;
           newTps[tid] = 0;
           this.log(`Tracker ${tid} went offline`);
         }
@@ -587,11 +601,11 @@ Alpine.data('otaApp', () => ({
 
     // Periodic info query for online trackers that haven't been queried yet
     this._infoInterval = setInterval(() => {
-      if (this.updating) return;
+      if (this.scanning || this.updating) return;
       for (const tidStr of Object.keys(this.trackers)) {
         const tid = Number(tidStr);
         if (this.trackers[tid]?.online && !this.trackers[tid]?.info && !this.trackers[tid]?.infoQueried) {
-          this._enqueueInfoQuery(tid);
+          this._queryTrackerInfo(tid, { autoSelect: true });
         }
       }
     }, 5000);
@@ -600,41 +614,49 @@ Alpine.data('otaApp', () => ({
   _stopMonitoring() {
     if (this._tpsInterval) { clearInterval(this._tpsInterval); this._tpsInterval = null; }
     if (this._infoInterval) { clearInterval(this._infoInterval); this._infoInterval = null; }
-    if (this._infoQueryTimer) { clearTimeout(this._infoQueryTimer); this._infoQueryTimer = null; }
+    if (this._autoRescanTimer) { clearTimeout(this._autoRescanTimer); this._autoRescanTimer = null; }
     if (this._monitorHandler && this.selectedDevice) {
       this.selectedDevice.removeEventListener('inputreport', this._monitorHandler);
     }
     this._monitorHandler = null;
-    this._infoQueue = [];
+    this.updateConfirmation = null;
+    this.scanning = false;
+    this.queryingTrackers = {};
+    this.queryingReceiver = false;
+    this.trackers = {};
+    this.selectedTrackers = {};
+    this.trackerTps = {};
+    this.receiverInfo = null;
+    this.receiverInfoQueried = false;
   },
 
-  _enqueueInfoQuery(tid) {
-    if (this._infoQueue.includes(tid)) return;
-    this._infoQueue.push(tid);
-    this._drainInfoQueue();
-  },
-
-  async _drainInfoQueue() {
-    if (this._infoDraining || this.updating) return;
-    this._infoDraining = true;
-    while (this._infoQueue.length > 0 && !this.updating) {
-      const tid = this._infoQueue.shift();
-      if (!this.trackers[tid]?.online) continue;
-      this.queryingTrackers = { ...this.queryingTrackers, [tid]: true };
-      try {
-        let info = await this._session.queryInfo(tid);
-        // Retry once on failure
-        if (!info) {
-          await new Promise((r) => setTimeout(r, 500));
-          info = await this._session.queryInfo(tid);
-        }
-        this.trackers[tid] = { ...this.trackers[tid], info: info || null, infoQueried: true };
-        // Auto-select trackers with valid OTA info
-        if (info && !this.updating) this.selectedTrackers[tid] = true;
-      } catch { /* ignore query failures during monitoring */ }
-      this.queryingTrackers = { ...this.queryingTrackers, [tid]: false };
+  async _queryTrackerInfo(tid, { autoSelect = false } = {}) {
+    const session = this._session;
+    const tracker = this.trackers[tid];
+    if (!session || !tracker || this.updating || this.queryingTrackers[tid]) return;
+    const query = Symbol();
+    this.queryingTrackers[tid] = query;
+    const isCurrent = () => this._session === session && !this.updating &&
+      this.trackers[tid] === tracker && this.queryingTrackers[tid] === query;
+    try {
+      const info = await session.queryInfo(tid, { isCurrent });
+      if (!isCurrent()) return;
+      if (!info || (tracker.info && tracker.info.boardTarget !== info.boardTarget)) {
+        delete this.selectedTrackers[tid];
+      } else if (autoSelect && tracker.online) {
+        this.selectedTrackers[tid] = true;
+      }
+      tracker.info = info;
+      tracker.infoQueried = true;
+      this.log(info
+        ? `Tracker ${tid}: v${info.version}, ${info.boardTarget}` +
+          (info.bootloaderVersion ? ` (BL v${info.bootloaderVersion})` : '')
+        : `Tracker ${tid}: no firmware info response`);
+    } catch (e) {
+      if (isCurrent()) this.log(`✗ Tracker ${tid} info query failed: ${e.message}`);
+    } finally {
+      if (isCurrent()) delete this.queryingTrackers[tid];
     }
-    this._infoDraining = false;
   },
 
   /** TPS-based glow class for tracker cards (shadow-only, compatible with selection ring) */
@@ -649,13 +671,18 @@ Alpine.data('otaApp', () => ({
   // ── Scan Trackers ───────────────────────────────────────────
 
   async scan() {
-    if (!this._session || this.scanning || this.updating) return;
+    const session = this._session;
+    if (!session || this.scanning || this.updating) return;
     this.scanning = true;
+    this.queryingTrackers = {};
+    const queries = this.queryingTrackers;
+    const isCurrent = () => this._session === session && this.queryingTrackers === queries && !this.updating;
     this.selectedTrackers = {};
     this.log('Scanning for trackers…');
 
     try {
-      const found = await this._session.discoverTrackers(1500);
+      const found = await session.discoverTrackers(1500);
+      if (!isCurrent()) return;
       const tids = Object.keys(found).map(Number).sort((a, b) => a - b);
 
       // Force-refresh: clear all cached info on rescan
@@ -672,35 +699,19 @@ Alpine.data('otaApp', () => ({
       const onlineIds = tids.filter((t) => found[t].online);
       this.log(`Found ${onlineIds.length} online, ${tids.length - onlineIds.length} offline tracker(s).`);
 
-      // Query firmware info for all online trackers
-      for (const tid of onlineIds) {
-        this.queryingTrackers = { ...this.queryingTrackers, [tid]: true };
-        try {
-          let info = await this._session.queryInfo(tid, { timeoutMs: 3000 });
-          // Retry once if first attempt fails
-          if (!info) {
-            await new Promise((r) => setTimeout(r, 500));
-            info = await this._session.queryInfo(tid, { timeoutMs: 3000 });
-          }
-          this.trackers[tid] = {
-            ...this.trackers[tid],
-            info: info || null,
-            infoQueried: true,
-          };
-          // Auto-select trackers with valid OTA info
-          if (info) this.selectedTrackers[tid] = true;
-        } catch {
-          this.trackers[tid] = { ...this.trackers[tid], info: null, infoQueried: true };
-        } finally {
-          this.queryingTrackers = { ...this.queryingTrackers, [tid]: false };
-        }
+      const targets = onlineIds.map(tid => [tid, this.trackers[tid]]);
+      for (const [tid, tracker] of targets) {
+        if (!isCurrent()) return;
+        if (this.trackers[tid] === tracker) await this._queryTrackerInfo(tid, { autoSelect: true });
       }
     } catch (e) {
-      this.log(`✗ Scan failed: ${e.message}`);
+      if (isCurrent()) this.log(`✗ Scan failed: ${e.message}`);
     } finally {
-      this.scanning = false;
-      this._autoMapFirmware();
-      this._cacheReceiverInfo();
+      if (isCurrent()) {
+        this.scanning = false;
+        this._autoMapFirmware();
+        this._cacheReceiverInfo();
+      }
     }
   },
 
@@ -711,31 +722,15 @@ Alpine.data('otaApp', () => ({
   },
 
   /** Refresh firmware info for a single tracker. */
-  async refreshTracker(tid) {
-    if (!this._session || this.updating) return;
-    this.log(`Refreshing tracker ${tid}…`);
-    this.queryingTrackers = { ...this.queryingTrackers, [tid]: true };
-    try {
-      const info = await this._session.queryInfo(tid);
-      if (info) {
-        this.trackers[tid] = { ...this.trackers[tid], info, infoQueried: true };
-        this.log(`Tracker ${tid}: v${info.version}, ${info.boardTarget}`);
-      } else {
-        this.trackers[tid] = { ...this.trackers[tid], info: null, infoQueried: true };
-        this.log(`Tracker ${tid}: no OTA response (may not support OTA)`);
-      }
-    } catch (e) {
-      this.log(`✗ Refresh tracker ${tid} failed: ${e.message}`);
-    } finally {
-      this.queryingTrackers = { ...this.queryingTrackers, [tid]: false };
-    }
+  refreshTracker(tid) {
+    if (this.scanning) return;
+    return this._queryTrackerInfo(tid);
   },
 
-  /** Whether a tracker can be selected for OTA (online and not known to lack OTA). */
+  /** Whether a tracker is online and has not failed the firmware info query. */
   canSelectTracker(tid) {
     const t = this.trackers[tid];
     if (!t?.online) return false;
-    // If queried and no info → no OTA support → can't select
     if (t.infoQueried && !t.info) return false;
     return true;
   },
@@ -786,30 +781,37 @@ Alpine.data('otaApp', () => ({
       const raw = await file.arrayBuffer();
       let parsed = this._parseFirmware(raw, file.name);
       const id = this._nextFwId++;
-      const identity = detectFirmwareIdentity(file.name);
-      const detectedBoard = identity.boardTarget;
+      const isBl = Boolean(parsed.isBootloader);
+      const identity = isBl
+        ? { role: 'bootloader', boardTarget: parsed.bootloaderBoardId, ambiguous: false, candidates: [] }
+        : detectFirmwareIdentity(file.name);
+      const detectedBoard = isBl ? parsed.bootloaderBoardId : identity.boardTarget;
 
       // If matched to receiver and receiver flashBase is known, check compatibility
-      const isReceiverFw = identity.role === 'receiver';
+      const isReceiverFw = !isBl && identity.role === 'receiver';
       let sdPlusApp = false;
-      if (isReceiverFw && this.receiverInfo && parsed.baseAddress !== this.receiverInfo.flashBase) {
+      if (!isBl && isReceiverFw && this.receiverInfo && parsed.baseAddress !== this.receiverInfo.flashBase) {
         if (parsed.baseAddress > this.receiverInfo.flashBase) {
           this.log(`⚠ ${file.name}: base 0x${parsed.baseAddress.toString(16)} > receiver 0x${this.receiverInfo.flashBase.toString(16)} — requires SoftDevice not present`);
         } else if (looksLikeSdPlusApp(parsed.data, parsed.baseAddress, this.receiverInfo.flashBase)) {
           sdPlusApp = true;
           parsed = this._parseFirmware(raw, file.name, this.receiverInfo.flashBase);
         }
-      } else if (!isReceiverFw && parsed.baseAddress < 0x27000) {
+      } else if (!isBl && !isReceiverFw && parsed.baseAddress < 0x27000) {
         sdPlusApp = looksLikeSdPlusApp(parsed.data, parsed.baseAddress, 0x27000);
       }
 
       this.firmwareFiles = [...this.firmwareFiles, { id, file, raw, parsed, identity, detectedBoard, sdPlusApp }];
       this.log(
-        `✓ Firmware loaded: ${file.name} — ` +
-        `${(parsed.data.length / 1024).toFixed(1)} KB, ` +
-        `CRC: 0x${parsed.crc32.toString(16).toUpperCase().padStart(8, '0')}` +
-        (sdPlusApp ? ' [SD+App]' : '') +
-        (identity.role ? ` → ${identity.role}:${detectedBoard}` : ' [target unknown]'),
+        isBl
+          ? `✓ Bootloader loaded: ${file.name} — ${(parsed.data.length / 1024).toFixed(1)} KB, ` +
+            `${parsed.bootloaderChip}, Board-ID: ${parsed.bootloaderBoardId}` +
+            (parsed.bootloaderVersion ? `, v${parsed.bootloaderVersion}` : '')
+          : `✓ Firmware loaded: ${file.name} — ` +
+            `${(parsed.data.length / 1024).toFixed(1)} KB, ` +
+            `CRC: 0x${parsed.crc32.toString(16).toUpperCase().padStart(8, '0')}` +
+            (sdPlusApp ? ' [SD+App]' : '') +
+            (identity.role ? ` → ${identity.role}:${detectedBoard}` : ' [target unknown]'),
       );
       this._autoMapFirmware();
       this._syncFirmwareStore();
@@ -884,6 +886,22 @@ Alpine.data('otaApp', () => ({
       this.ghDownloading = newDl;
     }
   },
+  setUpdateMode(mode) {
+    if (this.updating || (mode !== 'application' && mode !== 'bootloader')) return;
+    if (this.updateMode === mode) return;
+    this.updateMode = mode;
+    this.updateConfirmation = null;
+    this.selectedTrackers = {};
+    this.updateSuccess = null;
+    this.receiverUpdateResult = null;
+    this.trackerStatuses = {};
+    this.batchInfo = { current: 0, total: 0, trackerIds: [] };
+    clearTimeout(this._updateDismissTimer);
+    clearTimeout(this._autoRescanTimer);
+    this._autoRescanTimer = null;
+    this._autoMapFirmware();
+  },
+
   setFirmwareMapping(target, fwId) {
     const next = { ...this.firmwareMapping };
     if (fwId) next[target.key] = fwId;
@@ -891,9 +909,34 @@ Alpine.data('otaApp', () => ({
     this.firmwareMapping = next;
   },
 
+  _deviceInfosForTarget(target) {
+    if (target.role === 'receiver') {
+      return this.receiverInfo ? [this.receiverInfo] : [];
+    }
+    return Object.values(this.trackers)
+      .filter((t) => t?.online && t?.info?.boardTarget === target.boardTarget)
+      .map((t) => t.info);
+  },
+
   mappingGuard(target, fwId = this.firmwareMapping[target.key]) {
     const firmware = fwId ? this._getFirmware(Number(fwId)) : null;
     if (!firmware) return { firmware: null, level: 'error', code: 'unmapped' };
+    const isBlMode = this.updateMode === 'bootloader';
+    const isBlFw = Boolean(firmware.parsed?.isBootloader);
+    if (isBlMode !== isBlFw) {
+      return { firmware, level: 'error', code: 'purpose-mismatch' };
+    }
+    if (isBlMode) {
+      const res = compareBootloaderTarget(
+        target.role,
+        target.boardTarget,
+        this._deviceInfosForTarget(target),
+        firmware.parsed,
+      );
+      if (res.hard) return { firmware, ...res };
+      if (this.developerMode) return { firmware, level: 'warning', code: 'developer-bypass' };
+      return { firmware, ...res };
+    }
     if (this.developerMode) return { firmware, level: 'warning', code: 'developer-bypass' };
     return { firmware, ...compareFirmwareTarget(target.role, target.boardTarget, firmware.identity) };
   },
@@ -909,13 +952,22 @@ Alpine.data('otaApp', () => ({
       case 'role-mismatch': return this.$t('fw.roleMismatch', { role: identity.role });
       case 'target-mismatch': return this.$t('fw.targetMismatch', { target: identity.boardTarget });
       case 'ambiguous': return this.$t('fw.targetAmbiguous');
+      case 'purpose-mismatch': return this.$t('fw.purposeMismatch');
+      case 'bootloader-unsupported': return this.$t('fw.bootloaderUnsupported');
+      case 'chip-unknown': return this.$t('fw.chipUnknown');
+      case 'chip-mismatch': return this.$t('fw.chipMismatch', { chip: guard.chip || '' });
+      case 'bl-exact': return this.$t('fw.blTargetExact', { boardId: guard.firmware?.parsed?.bootloaderBoardId || '' });
+      case 'bl-board-mismatch': return this.$t('fw.blBoardMismatch', { expected: guard.expected || '', actual: guard.actual || '' });
+      case 'bl-board-unknown': return this.$t('fw.blBoardUnknown', { boardId: guard.firmware?.parsed?.bootloaderBoardId || '' });
+      case 'bl-low-flash-warning': return this.$t('fw.blLowFlashWarning');
       default: return '';
     }
   },
 
-  /** Auto-map only exact role + target matches. Never fan one file out to other targets. */
+  /** Auto-map only exact mode-consistent matches. Never fan one file out to other targets. */
   _autoMapFirmware() {
     const next = {};
+    const isBlMode = this.updateMode === 'bootloader';
     for (const target of this.updateTargets) {
       const existing = this.firmwareMapping[target.key];
       if (existing) {
@@ -923,26 +975,39 @@ Alpine.data('otaApp', () => ({
         if (guard.firmware && guard.level !== 'error') next[target.key] = existing;
       }
       if (next[target.key]) continue;
-      const exact = this.firmwareFiles.find((fw) => (
-        fw.identity?.role === target.role && fw.identity?.boardTarget === target.boardTarget
-      ));
-      if (exact) next[target.key] = exact.id;
+      if (isBlMode) {
+        const spec = bootloaderSpecForTarget(target.boardTarget);
+        if (!spec) continue;
+        const candidates = this.modeFirmwareFiles.filter((fw) => {
+          const g = this.mappingGuard(target, fw.id);
+          return g.exactBoardMatch === true && g.level !== 'error';
+        });
+        const primary = candidates.find((fw) => fw.parsed.bootloaderBoardId === spec.boardIds[0]) || candidates[0];
+        if (primary) next[target.key] = primary.id;
+      } else {
+        const exact = this.modeFirmwareFiles.find((fw) => (
+          fw.identity?.role === target.role && fw.identity?.boardTarget === target.boardTarget
+        ));
+        if (exact) next[target.key] = exact.id;
+      }
     }
     this.firmwareMapping = next;
   },
 
-  /** Sync loaded firmware list to the shared Alpine store for Serial DFU bridge. */
+  /** Sync loaded application firmware list to the shared Alpine store for Serial DFU bridge. */
   _syncFirmwareStore() {
-    Alpine.store('firmware').files = this.firmwareFiles.map(fw => ({
-      id: fw.id,
-      name: fw.file?.name ?? `firmware-${fw.id}`,
-      size: fw.raw.byteLength,
-      data: fw.raw,
-      format: fw.file?.name?.split('.').pop()?.toLowerCase() || 'uf2',
-      role: fw.identity?.role || null,
-      boardTarget: fw.identity?.boardTarget || null,
-      targetAmbiguous: Boolean(fw.identity?.ambiguous),
-    }));
+    Alpine.store('firmware').files = this.firmwareFiles
+      .filter((fw) => !fw.parsed?.isBootloader)
+      .map(fw => ({
+        id: fw.id,
+        name: fw.file?.name ?? `firmware-${fw.id}`,
+        size: fw.raw.byteLength,
+        data: fw.raw,
+        format: fw.file?.name?.split('.').pop()?.toLowerCase() || 'uf2',
+        role: fw.identity?.role || null,
+        boardTarget: fw.identity?.boardTarget || null,
+        targetAmbiguous: Boolean(fw.identity?.ambiguous),
+      }));
   },
 
   /** Get firmware entry by id. */
@@ -955,6 +1020,7 @@ Alpine.data('otaApp', () => ({
     if (!this.receiverInfo) return;
     const base = this.receiverInfo.flashBase;
     for (const fw of this.firmwareFiles) {
+      if (fw.parsed?.isBootloader) continue;
       const isRcv = fw.identity?.role === 'receiver';
       if (isRcv && fw.parsed.baseAddress !== base) {
         if (fw.parsed.baseAddress > base) {
@@ -998,9 +1064,23 @@ Alpine.data('otaApp', () => ({
 
   requestUpdate() {
     if (!this.canUpdate) return;
-    const items = this._confirmationItems(this.selectedUpdateTargets);
-    if (items.some((item) => item.level === 'error')) return;
-    this.updateConfirmation = { items };
+    const mode = this.updateMode;
+    const targets = this.selectedUpdateTargets;
+    const items = this._confirmationItems(targets);
+    if (items.length === 0 || items.some((item) => item.level === 'error')) return;
+    const firmwareByTarget = Object.fromEntries(items.map((item) => [item.key, item.firmware]));
+    const trackerIds = [...this.selectedIds];
+    const trackerRefs = new Map(trackerIds.map((tid) => [tid, this.trackers[tid]]));
+    this.updateConfirmation = {
+      mode,
+      items,
+      session: this._session,
+      device: this.selectedDevice,
+      trackerIds,
+      trackerRefs,
+      receiverBoard: this._hasReceiverUpdate() ? this.receiverInfo.boardTarget : null,
+      firmwareByTarget,
+    };
   },
 
   cancelUpdateConfirmation() {
@@ -1009,127 +1089,224 @@ Alpine.data('otaApp', () => ({
 
   confirmUpdate() {
     if (!this.updateConfirmation) return;
+    const frozenPlan = this.updateConfirmation;
     this.updateConfirmation = null;
-    this.startUpdate();
+    if (frozenPlan.session !== this._session || frozenPlan.device !== this.selectedDevice) {
+      this.log('✗ Confirmed device session changed; please review and confirm again.');
+      return;
+    }
+    if (frozenPlan.trackerRefs) {
+      for (const [tid, ref] of frozenPlan.trackerRefs) {
+        if (this.trackers[tid] !== ref) {
+          this.log(`✗ Tracker ${tid} pairing changed before confirmation; please confirm again.`);
+          return;
+        }
+      }
+    }
+    this.startUpdate(frozenPlan);
   },
 
   // ── Update Flow ─────────────────────────────────────────────
 
-  async startUpdate() {
-    if (!this.canUpdate) return;
+  async startUpdate(frozenPlan = null) {
+    const session = this._session;
+    if (!session || (!frozenPlan && !this.canUpdate) || this.updating) return;
+    if (frozenPlan && (frozenPlan.session !== session || frozenPlan.device !== this.selectedDevice)) {
+      this.log('✗ Device session changed after confirmation; update cancelled.');
+      return;
+    }
 
-    const ids = this.selectedIds;
+    const mode = frozenPlan ? frozenPlan.mode : this.updateMode;
+    const isBlMode = mode === 'bootloader';
+    const ids = frozenPlan ? [...frozenPlan.trackerIds] : this.selectedIds;
+    const requestedTrackers = frozenPlan?.trackerRefs
+      ? new Map(frozenPlan.trackerRefs)
+      : new Map(ids.map(tid => [tid, this.trackers[tid]]));
+    const receiverBoard = frozenPlan
+      ? frozenPlan.receiverBoard
+      : (this._hasReceiverUpdate() ? this.receiverInfo.boardTarget : null);
+    const resolveTargetFirmware = (target) => {
+      if (frozenPlan) {
+        const fwEntry = frozenPlan.firmwareByTarget?.[target.key] || null;
+        return fwEntry ? { firmware: fwEntry, level: 'ok' } : { firmware: null, level: 'error' };
+      }
+      return this.mappingGuard(target);
+    };
+
     this.updating = true;
-    this._session.beginUpdate();
+    this.scanning = false;
+    this.queryingTrackers = {};
+    this.queryingReceiver = false;
+    session.beginUpdate();
     clearTimeout(this._updateDismissTimer);
+    clearTimeout(this._autoRescanTimer);
+    this._autoRescanTimer = null;
+    this.updateSuccess = null;
+    this.receiverUpdateResult = null;
     this.updatePhase = '';
     this.updateStep = 0;
     this.trackerStatuses = {};
+    this.batchInfo = { current: 0, total: 0, trackerIds: [] };
     this.progress = { consumed: 0, total: 1, speed: 0, inFlight: 0 };
 
     try {
-      // Query info for selected trackers and group by board_target
-      const boardGroups = {};
+      const failPreflight = (message) => {
+        this.log(`✗ Update not started: ${message}`);
+        this.updateSuccess = false;
+      };
+      const isSessionCurrent = () => this._session === session;
+      const receiverInfo = receiverBoard && await session.queryReceiverInfo({
+        preflight: true,
+        isCurrent: isSessionCurrent,
+      });
+      session._ensureActive();
+      if (!isSessionCurrent()) throw new Error('Aborted');
+      if (receiverBoard) {
+        this.receiverInfo = receiverInfo;
+        this.receiverInfoQueried = true;
+        if (!receiverInfo) return failPreflight('No firmware info response from the receiver.');
+        if (receiverInfo.boardTarget !== receiverBoard) {
+          return failPreflight('Receiver firmware target changed. Confirm the new target before updating.');
+        }
+        if (receiverInfo.protocolVersion === 0 || receiverInfo.bootloader === 'nrf5_opendfu') {
+          return failPreflight('Receiver is no longer eligible for self-OTA.');
+        }
+        if (isBlMode && receiverInfo.bootloader !== 'adafruit_uf2') {
+          return failPreflight('Receiver bootloader OTA requires Adafruit UF2 bootloader.');
+        }
+      }
+      const receiverFwEntry = receiverInfo
+        ? resolveTargetFirmware(this._targetFor('receiver', receiverInfo.boardTarget))
+        : null;
+      const receiverPlan = receiverInfo
+        ? this._planReceiverOTA(receiverInfo, mode, receiverFwEntry)
+        : null;
+      if (receiverBoard && !receiverPlan) return failPreflight('Cannot prepare the mapped receiver firmware.');
 
-      for (const tid of ids) {
-        this._session._ensureActive();
-        const cached = this.trackers[tid]?.info;
-        const info = cached || await this._session.queryInfo(tid);
-        if (!info || !info.boardTarget) {
-          this.log(`⚠ Tracker ${tid}: could not get info, skipping`);
-          continue;
+      const boardGroups = new Map();
+      for (const [tid, tracker] of requestedTrackers) {
+        session._ensureActive();
+        const confirmedBoard = tracker?.info?.boardTarget;
+        const isCurrent = () => isSessionCurrent() && this.trackers[tid] === tracker;
+        if (!isCurrent()) return failPreflight(`Tracker ${tid} pairing changed. Scan again before updating.`);
+        if (!confirmedBoard) return failPreflight(`Tracker ${tid} has no confirmed firmware target. Refresh its info first.`);
+
+        const info = await session.queryInfo(tid, { preflight: true, isCurrent });
+        session._ensureActive();
+        if (!isSessionCurrent()) throw new Error('Aborted');
+        if (!isCurrent()) return failPreflight(`Tracker ${tid} pairing changed. Scan again before updating.`);
+
+        tracker.info = info;
+        tracker.infoQueried = true;
+        if (info?.boardTarget !== confirmedBoard) {
+          delete this.selectedTrackers[tid];
+          return failPreflight(`Tracker ${tid}: ${info ? 'firmware target changed' : 'no firmware info response'}.`);
         }
 
         // Block OTA for nRF5 OpenDFU bootloader trackers (ACL flash protection)
         if (info.bootloader === 'nrf5_opendfu') {
-          this.log(`⚠ Tracker ${tid}: nRF5 OpenDFU bootloader — OTA not supported (ACL flash protection). Use SWD/DFU.`);
-          continue;
+          return failPreflight(`Tracker ${tid} uses nRF5 OpenDFU with ACL flash protection. Use SWD/DFU.`);
+        }
+        if (isBlMode && info.bootloader !== 'adafruit_uf2') {
+          return failPreflight(`Tracker ${tid} does not use Adafruit UF2 bootloader.`);
         }
 
-        if (!boardGroups[info.boardTarget]) {
-          boardGroups[info.boardTarget] = { tids: [], info };
-        }
-        boardGroups[info.boardTarget].tids.push(tid);
+        const key = isBlMode ? `${info.boardTarget}:bl` : `${info.boardTarget}:${info.flashBase}`;
+        if (!boardGroups.has(key)) boardGroups.set(key, { tids: [], info });
+        boardGroups.get(key).tids.push(tid);
       }
 
       // Build batch plan with per-target firmware
       const plan = [];
-      for (const [bt, group] of Object.entries(boardGroups)) {
+      for (const group of boardGroups.values()) {
+        const bt = group.info.boardTarget;
         const target = this._targetFor('tracker', bt);
-        const guard = this.mappingGuard(target);
+        const guard = resolveTargetFirmware(target);
         const fwEntry = guard.firmware;
         if (!fwEntry || guard.level === 'error') {
-          this.log(`✗ Invalid firmware mapping for tracker target: ${bt}`);
-          continue;
+          return failPreflight(`Invalid firmware mapping for tracker target: ${bt}.`);
         }
 
         let fw = fwEntry.parsed;
-        let deviceBase = group.info.flashBase;
-        if (deviceBase === 0 && fwEntry.sdPlusApp) deviceBase = 0x27000;
-
-        if (deviceBase !== 0 && fw.baseAddress !== deviceBase) {
-          if (fw.baseAddress > deviceBase) {
-            this.log(`✗ Firmware base 0x${fw.baseAddress.toString(16).padStart(5, '0')} > tracker base 0x${deviceBase.toString(16).padStart(5, '0')} — firmware requires SoftDevice not present. Skipping ${bt}.`);
-            continue;
+        if (isBlMode !== Boolean(fw?.isBootloader)) {
+          return failPreflight(`Image purpose mismatch for tracker target: ${bt}.`);
+        }
+        if (isBlMode) {
+          const blCheck = compareBootloaderTarget('tracker', bt, [group.info], fw);
+          if (blCheck.hard || (!this.developerMode && blCheck.level === 'error')) {
+            return failPreflight(`Bootloader image rejected for tracker target: ${bt} (${blCheck.code}).`);
           }
-          if (looksLikeSdPlusApp(fw.data, fw.baseAddress, deviceBase)) {
-            this.log(`Detected SD+App image, extracting app at 0x${deviceBase.toString(16).padStart(5, '0')}…`);
-            try {
-              fw = this._parseFirmware(fwEntry.raw, fwEntry.file.name, deviceBase);
-              this.log(`Extracted: ${(fw.data.length / 1024).toFixed(1)} KB at 0x${fw.baseAddress.toString(16).padStart(5, '0')}`);
-            } catch (e) {
-              this.log(`✗ Cannot extract app from SD+App image: ${e.message}. Skipping ${bt}.`);
-              continue;
+        } else {
+          let deviceBase = group.info.flashBase;
+          if (deviceBase === 0 && fwEntry.sdPlusApp) deviceBase = 0x27000;
+
+          if (deviceBase !== 0 && fw.baseAddress !== deviceBase) {
+            if (fw.baseAddress > deviceBase) {
+              return failPreflight(`Firmware for ${bt} requires SoftDevice not present on the tracker.`);
             }
-          } else {
-            this.log(`Cross-base update: firmware at 0x${fw.baseAddress.toString(16).padStart(5, '0')}, tracker at 0x${deviceBase.toString(16).padStart(5, '0')} — proceeding`);
+            if (looksLikeSdPlusApp(fw.data, fw.baseAddress, deviceBase)) {
+              this.log(`Detected SD+App image, extracting app at 0x${deviceBase.toString(16).padStart(5, '0')}…`);
+              try {
+                fw = this._parseFirmware(fwEntry.raw, fwEntry.file.name, deviceBase);
+                this.log(`Extracted: ${(fw.data.length / 1024).toFixed(1)} KB at 0x${fw.baseAddress.toString(16).padStart(5, '0')}`);
+              } catch (e) {
+                return failPreflight(`Cannot extract app for ${bt}: ${e.message}`);
+              }
+            } else {
+              this.log(`Cross-base update: firmware at 0x${fw.baseAddress.toString(16).padStart(5, '0')}, tracker at 0x${deviceBase.toString(16).padStart(5, '0')} — proceeding`);
+            }
           }
         }
 
-        const mp = bt.includes('nrf52840') ? 2 : 1;
+        const mp = isBlMode ? 1 : (bt.includes('nrf52840') ? 2 : 1);
         for (let i = 0; i < group.tids.length; i += mp) {
           plan.push({ boardTarget: bt, ids: group.tids.slice(i, i + mp), firmware: fw });
         }
       }
 
-      if (plan.length === 0 && !this._hasReceiverUpdate()) {
-        this.log('✗ No valid targets found.');
-        this.updating = false;
-        return;
+      if (plan.length === 0 && !receiverPlan) return failPreflight('No valid targets found.');
+      for (const [tid, tracker] of requestedTrackers) {
+        if (this.trackers[tid] !== tracker) {
+          return failPreflight(`Tracker ${tid} pairing changed. Scan again before updating.`);
+        }
       }
 
       if (plan.length > 0) {
-        this.log(`Update plan: ${plan.length} tracker batch(es)` + (this._hasReceiverUpdate() ? ' + receiver' : ''));
+        this.log(`Update plan: ${plan.length} tracker batch(es)` + (receiverPlan ? ' + receiver' : ''));
       }
 
       // Execute tracker batches
       let allOk = true;
       for (let b = 0; b < plan.length; b++) {
-        this._session._ensureActive();
+        session._ensureActive();
         const { boardTarget, ids: batchIds, firmware: fw } = plan[b];
+        if (batchIds.some((tid) => this.trackers[tid] !== requestedTrackers.get(tid))) {
+          throw new Error('Tracker pairing changed after preflight; scan again before updating.');
+        }
         this.batchInfo = { current: b + 1, total: plan.length, trackerIds: batchIds };
         this.progress = { consumed: 0, total: 1, speed: 0, inFlight: 0 };
         this._activeFirmware = fw;
 
-        const ok = await this._session.performUpdate(batchIds, fw, boardTarget);
-        if (!ok) allOk = false;
+        if (!await session.performUpdate(batchIds, fw, boardTarget)) allOk = false;
 
         // Brief pause between batches
         if (b + 1 < plan.length) {
           await new Promise((r) => setTimeout(r, 2000));
-          this._session._ensureActive();
+          session._ensureActive();
         }
       }
 
-      this._session._ensureActive();
-      if (allOk && this._hasReceiverUpdate()) {
+      session._ensureActive();
+      if (allOk && receiverPlan) {
         if (plan.length > 0) {
           this.log('Tracker updates complete. Updating receiver…');
           await new Promise((r) => setTimeout(r, 2000));
         }
-        this._session._ensureActive();
-        const rcvOk = await this._performReceiverOTA();
-        if (!rcvOk) allOk = false;
+        session._ensureActive();
+        this.receiverUpdateResult = await this._performReceiverOTA(session, receiverPlan);
+        this._activeFirmware = null;
+        this.log(Alpine.store('i18n').t(`receiver.updateResult.${this.receiverUpdateResult}`));
+        return;
       }
 
       this._activeFirmware = null;
@@ -1147,7 +1324,11 @@ Alpine.data('otaApp', () => ({
       // Auto-rescan after 5 seconds
       if (allOk && plan.length > 0) {
         this.log('Auto-rescan in 5 seconds…');
-        setTimeout(() => this.scan(), 5000);
+        clearTimeout(this._autoRescanTimer);
+        this._autoRescanTimer = setTimeout(() => {
+          this._autoRescanTimer = null;
+          if (this._session === session && this.updateMode === mode) this.scan();
+        }, 5000);
       }
 
     } catch (e) {
@@ -1158,42 +1339,45 @@ Alpine.data('otaApp', () => ({
       }
       this.updateSuccess = false;
       this._activeFirmware = null;
-      this._session.abort();
-      await this._session._abortPromise;
+      await session.abort();
     } finally {
+      session.endUpdate();
       this.updating = false;
       this.receiverUpdating = false;
+      if (this._session && this._session !== session) {
+        this.scan();
+        this.queryReceiverInfo();
+      }
     }
   },
   async abortUpdate() {
-    if (!this._session) return;
-    this._session.abort();
+    if (!this.updating || !this._session?._updating) return;
     this.log('Aborting…');
+    await this._session.abort();
   },
 
   // ── Receiver OTA ──────────────────────────────────────────────
 
-  async queryReceiverInfo({ autoRetry = true } = {}) {
-    if (!this._session) return;
-    this.queryingReceiver = true;
+  async queryReceiverInfo() {
+    const session = this._session;
+    if (!session || this.updating || this.queryingReceiver) return;
+    const query = Symbol();
+    this.queryingReceiver = query;
+    const isCurrent = () => this._session === session && !this.updating && this.queryingReceiver === query;
     try {
-      let info = await this._session.queryReceiverInfo({ timeoutMs: 5000 });
-      // Auto-retry once if no response (receiver may not be ready yet)
-      if (!info && autoRetry) {
-        await new Promise((r) => setTimeout(r, 2000));
-        if (!this._session) return; // disconnected during delay
-        info = await this._session.queryReceiverInfo({ timeoutMs: 5000 });
-      }
+      const info = await session.queryReceiverInfo({ isCurrent });
+      if (!isCurrent()) return;
       if (info) {
         this.receiverInfo = info;
         this.receiverInfoQueried = true;
         this.log(
           `Receiver: v${info.version}  ${info.buildDate}  ${info.boardTarget}  ` +
           `flash:0x${info.flashBase.toString(16).padStart(5, '0')}  ` +
-          `${(info.firmwareSize / 1024).toFixed(0)}KB  ${info.bootloader}`,
+          `${(info.firmwareSize / 1024).toFixed(0)}KB  ${info.bootloader}` +
+          (info.bootloaderVersion ? ` (v${info.bootloaderVersion})` : ''),
         );
         this._reparseReceiverFirmware();
-        this._autoMapFirmware();
+        if (!this.scanning) this._autoMapFirmware();
         if (info.bootloader === 'nrf5_opendfu') {
           this.log('⚠ nRF5 OpenDFU bootloader detected — enter DFU mode (double-tap reset), then use Serial DFU below to flash.');
         }
@@ -1203,10 +1387,11 @@ Alpine.data('otaApp', () => ({
         this.log('⚠ Receiver did not respond — tap Refresh to retry');
       }
     } catch (e) {
+      if (!isCurrent()) return;
       this.receiverInfoQueried = true;
       this.log(`✗ Receiver info query error: ${e.message}`);
     } finally {
-      this.queryingReceiver = false;
+      if (isCurrent()) this.queryingReceiver = false;
     }
   },
 
@@ -1264,22 +1449,30 @@ Alpine.data('otaApp', () => ({
     return guard.firmware && guard.level !== 'error';
   },
 
-  /** Perform receiver OTA update (used by unified update flow). */
-  async _performReceiverOTA() {
-    const bt = this.receiverInfo.boardTarget;
+  /** Resolve the receiver image before any target begins OTA. */
+  _planReceiverOTA(receiverInfo, mode = this.updateMode, explicitGuard = null) {
+    const bt = receiverInfo.boardTarget;
     const target = this._targetFor('receiver', bt);
-    const guard = this.mappingGuard(target);
+    const guard = explicitGuard || this.mappingGuard(target);
     const fwEntry = guard.firmware;
-    if (!fwEntry || guard.level === 'error') return false;
+    if (!fwEntry || guard.level === 'error') return null;
 
     let fw = fwEntry.parsed;
-    let deviceBase = this.receiverInfo.flashBase;
+    const isBlMode = mode === 'bootloader';
+    if (isBlMode !== Boolean(fw?.isBootloader)) return null;
+    if (isBlMode) {
+      const blCheck = compareBootloaderTarget('receiver', bt, [receiverInfo], fw);
+      if (blCheck.hard || (!this.developerMode && blCheck.level === 'error')) return null;
+      return { boardTarget: bt, firmware: fw };
+    }
+
+    let deviceBase = receiverInfo.flashBase;
     if (deviceBase === 0 && fwEntry.sdPlusApp) deviceBase = 0x27000;
 
     if (deviceBase !== 0 && fw.baseAddress !== deviceBase) {
       if (fw.baseAddress > deviceBase) {
         this.log(`✗ Firmware base 0x${fw.baseAddress.toString(16).padStart(5, '0')} > receiver base 0x${deviceBase.toString(16).padStart(5, '0')} — firmware requires SoftDevice not present.`);
-        return false;
+        return null;
       }
       if (looksLikeSdPlusApp(fw.data, fw.baseAddress, deviceBase)) {
         this.log(`Detected SD+App image, extracting app at 0x${deviceBase.toString(16).padStart(5, '0')}…`);
@@ -1288,24 +1481,26 @@ Alpine.data('otaApp', () => ({
           this.log(`Extracted: ${(fw.data.length / 1024).toFixed(1)} KB at 0x${fw.baseAddress.toString(16).padStart(5, '0')}`);
         } catch (e) {
           this.log(`✗ Cannot extract app from SD+App image: ${e.message}`);
-          return false;
+          return null;
         }
       } else {
         this.log(`Cross-base update: firmware at 0x${fw.baseAddress.toString(16).padStart(5, '0')}, receiver at 0x${deviceBase.toString(16).padStart(5, '0')} — proceeding`);
       }
     }
+    return { boardTarget: bt, firmware: fw };
+  },
 
+  async _performReceiverOTA(session, { boardTarget: bt, firmware: fw }) {
     this.receiverUpdating = true;
+    this._activeFirmware = fw;
     this.progress = { consumed: 0, total: 1, speed: 0, inFlight: 0 };
     this.log(`Updating receiver (${bt}, ${(fw.data.length / 1024).toFixed(1)} KB)…`);
 
     try {
-      const ok = await this._session.performReceiverUpdate(fw, bt);
-      this.log(ok ? 'Receiver activation submitted; reconnect to confirm firmware.' : 'Receiver OTA update failed');
-      return ok;
+      return await session.performReceiverUpdate(fw, bt);
     } catch (e) {
       this.log(`✗ Receiver OTA error: ${e.message}`);
-      return false;
+      return 'failed';
     } finally {
       this.receiverUpdating = false;
     }
@@ -1314,10 +1509,15 @@ Alpine.data('otaApp', () => ({
   /** Standalone receiver update (kept for callers outside the unified card). */
   async startReceiverUpdate() {
     if (!this._session || !this.receiverInfo || !this._hasReceiverUpdate()) return;
+    const target = this._targetFor('receiver', this.receiverInfo.boardTarget);
+    const items = this._confirmationItems([target]);
+    if (items.some((item) => item.level === 'error')) return;
     this.updateConfirmation = {
-      items: this._confirmationItems([
-        this._targetFor('receiver', this.receiverInfo.boardTarget),
-      ]),
+      mode: this.updateMode,
+      items,
+      trackerIds: [],
+      receiverBoard: this.receiverInfo.boardTarget,
+      firmwareByTarget: { [target.key]: items[0].firmware },
     };
   },
 
@@ -1332,6 +1532,22 @@ Alpine.data('otaApp', () => ({
       this.log(`Loaded ${this.ghReleases.length} release(s) from GitHub`);
     } catch (e) {
       this.log(`✗ Failed to load releases: ${e.message}`);
+    } finally {
+      this.ghLoading = false;
+    }
+  },
+
+  async ghLoadBootloaderReleases() {
+    if (this.ghBootloaderReleases.length > 0) return;
+    this.ghLoading = true;
+    try {
+      this.ghBootloaderReleases = await fetchBootloaderReleases();
+      if (this.ghBootloaderReleases.length > 0) {
+        this.ghSelectedBootloaderRelease = this.ghBootloaderReleases[0].tag;
+      }
+      this.log(`Loaded ${this.ghBootloaderReleases.length} bootloader release(s) from GitHub`);
+    } catch (e) {
+      this.log(`✗ Failed to load bootloader releases: ${e.message}`);
     } finally {
       this.ghLoading = false;
     }
@@ -1391,6 +1607,38 @@ Alpine.data('otaApp', () => ({
 
   get ghCurrentRelease() {
     return this.ghReleases.find((r) => r.tag === this.ghSelectedRelease);
+  },
+
+  get ghCurrentBootloaderRelease() {
+    return this.ghBootloaderReleases.find((r) => r.tag === this.ghSelectedBootloaderRelease);
+  },
+
+  get ghFilteredBootloaderAssets() {
+    const release = this.ghCurrentBootloaderRelease;
+    if (!release) return [];
+    const connectedBoards = new Set();
+    for (const bt of this.ghDetectedTargets) {
+      const spec = bootloaderSpecForTarget(bt);
+      if (spec) connectedBoards.add(spec.board);
+    }
+    if (this.receiverInfo?.boardTarget) {
+      const spec = bootloaderSpecForTarget(this.receiverInfo.boardTarget);
+      if (spec) connectedBoards.add(spec.board);
+    }
+    const annotated = release.assets.map((asset) => {
+      const blBoard = matchBootloaderAssetBoard(asset.name);
+      const matched = Boolean(blBoard && connectedBoards.has(blBoard));
+      return { ...asset, _matchedTarget: blBoard, _matched: matched };
+    });
+    annotated.sort((a, b) => {
+      if (a._matched && !b._matched) return -1;
+      if (!a._matched && b._matched) return 1;
+      return a.name.localeCompare(b.name);
+    });
+    if (this.ghFilterByTarget && connectedBoards.size > 0) {
+      return annotated.filter((item) => item._matched);
+    }
+    return annotated;
   },
 
   get ghCurrentRun() {
@@ -1473,6 +1721,7 @@ Alpine.data('otaApp', () => ({
   ghSwitchTab(tab) {
     this.ghTab = tab;
     if (tab === 'releases') this.ghLoadReleases();
+    else if (tab === 'bootloaders') this.ghLoadBootloaderReleases();
     else if (tab === 'ci') this.ghLoadCIRuns();
     else if (tab === 'receiver-ci') this.ghLoadReceiverCIRuns();
   },
@@ -1482,6 +1731,7 @@ Alpine.data('otaApp', () => ({
     this.ghExpanded = !this.ghExpanded;
     if (this.ghExpanded) {
       if (this.ghTab === 'releases') this.ghLoadReleases();
+      else if (this.ghTab === 'bootloaders') this.ghLoadBootloaderReleases();
       else if (this.ghTab === 'ci') this.ghLoadCIRuns();
       else if (this.ghTab === 'receiver-ci') this.ghLoadReceiverCIRuns();
     }
@@ -1505,7 +1755,11 @@ Alpine.data('otaApp', () => ({
 
       if (result) {
         // Success — parse and add as firmware
-        await this._addFirmwareFromBuffer(result.data, asset.name);
+        const loaded = await this._addFirmwareFromBuffer(result.data, asset.name);
+        if (!loaded.ok) {
+          this.ghDownloading = { ...this.ghDownloading, [key]: { progress: 0, error: loaded.error, done: false } };
+          return;
+        }
         this.ghDownloading = { ...this.ghDownloading, [key]: { progress: 1, error: null, done: true } };
         this.log(`✓ Downloaded and loaded: ${asset.name}`);
       } else {
@@ -1531,9 +1785,22 @@ Alpine.data('otaApp', () => ({
       });
 
       if (uf2Files) {
-        for (const uf2 of uf2Files) await this._addFirmwareFromBuffer(uf2.data, uf2.name);
+        let loadedCount = 0;
+        let firstError = null;
+        for (const uf2 of uf2Files) {
+          const loaded = await this._addFirmwareFromBuffer(uf2.data, uf2.name);
+          if (loaded.ok) loadedCount++;
+          else if (!firstError) firstError = loaded.error;
+        }
+        if (loadedCount === 0 || firstError) {
+          this.ghDownloading = {
+            ...this.ghDownloading,
+            [key]: { progress: 0, error: firstError || 'No valid firmware files found', done: false },
+          };
+          return;
+        }
         this.ghDownloading = { ...this.ghDownloading, [key]: { progress: 1, error: null, done: true } };
-        this.log(`✓ Downloaded and extracted: ${artifact.name} (${uf2Files.length} file(s))`);
+        this.log(`✓ Downloaded and extracted: ${artifact.name} (${loadedCount} file(s))`);
       } else {
         openDownloadUrl(artifact.downloadUrl.replace(/\.zip$/, ''));
         this.ghDownloading = { ...this.ghDownloading, [key]: { progress: 0, error: null, fallback: true } };
@@ -1550,34 +1817,43 @@ Alpine.data('otaApp', () => ({
     try {
       let parsed = this._parseFirmware(buffer, name);
       const id = this._nextFwId++;
-      const identity = detectFirmwareIdentity(name);
-      const detectedBoard = identity.boardTarget;
-      const isReceiverFw = identity.role === 'receiver';
+      const isBl = Boolean(parsed.isBootloader);
+      const identity = isBl
+        ? { role: 'bootloader', boardTarget: parsed.bootloaderBoardId, ambiguous: false, candidates: [] }
+        : detectFirmwareIdentity(name);
+      const detectedBoard = isBl ? parsed.bootloaderBoardId : identity.boardTarget;
+      const isReceiverFw = !isBl && identity.role === 'receiver';
       let sdPlusApp = false;
-      if (isReceiverFw && this.receiverInfo && parsed.baseAddress !== this.receiverInfo.flashBase) {
+      if (!isBl && isReceiverFw && this.receiverInfo && parsed.baseAddress !== this.receiverInfo.flashBase) {
         if (parsed.baseAddress > this.receiverInfo.flashBase) {
           this.log(`⚠ ${name}: base 0x${parsed.baseAddress.toString(16)} > receiver 0x${this.receiverInfo.flashBase.toString(16)} — requires SoftDevice not present`);
         } else if (looksLikeSdPlusApp(parsed.data, parsed.baseAddress, this.receiverInfo.flashBase)) {
           sdPlusApp = true;
           parsed = this._parseFirmware(buffer, name, this.receiverInfo.flashBase);
         }
-      } else if (!isReceiverFw && parsed.baseAddress < 0x27000) {
+      } else if (!isBl && !isReceiverFw && parsed.baseAddress < 0x27000) {
         sdPlusApp = looksLikeSdPlusApp(parsed.data, parsed.baseAddress, 0x27000);
       }
 
       const file = { name, size: buffer.byteLength };
       this.firmwareFiles = [...this.firmwareFiles, { id, file, raw: buffer, parsed, identity, detectedBoard, sdPlusApp }];
       this.log(
-        `✓ Firmware loaded: ${name} — ` +
-        `${(parsed.data.length / 1024).toFixed(1)} KB, ` +
-        `CRC: 0x${parsed.crc32.toString(16).toUpperCase().padStart(8, '0')}` +
-        (sdPlusApp ? ' [SD+App]' : '') +
-        (identity.role ? ` → ${identity.role}:${detectedBoard}` : ' [target unknown]'),
+        isBl
+          ? `✓ Bootloader loaded: ${name} — ${(parsed.data.length / 1024).toFixed(1)} KB, ` +
+            `${parsed.bootloaderChip}, Board-ID: ${parsed.bootloaderBoardId}` +
+            (parsed.bootloaderVersion ? `, v${parsed.bootloaderVersion}` : '')
+          : `✓ Firmware loaded: ${name} — ` +
+            `${(parsed.data.length / 1024).toFixed(1)} KB, ` +
+            `CRC: 0x${parsed.crc32.toString(16).toUpperCase().padStart(8, '0')}` +
+            (sdPlusApp ? ' [SD+App]' : '') +
+            (identity.role ? ` → ${identity.role}:${detectedBoard}` : ' [target unknown]'),
       );
       this._autoMapFirmware();
       this._syncFirmwareStore();
+      return { ok: true };
     } catch (e) {
       this.log(`✗ Firmware parse error (${name}): ${e.message}`);
+      return { ok: false, error: e.message };
     }
   },
 

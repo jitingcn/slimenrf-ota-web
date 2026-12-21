@@ -76,8 +76,18 @@ js/
 Direct port of `esb_ota.py` to WebHID:
 - **VID** `0x1209` / **PID** `0x7690`
 - 64-byte HID reports with 4 × 16-byte sub-report packing
-- Flow-controlled streaming with ring buffer backpressure (max 239 in-flight)
+- Flow-controlled streaming with ring buffer backpressure
 - Batch parallel updates grouped by board target (2 parallel for nRF52840, 1 for others)
+
+Tracker information queries allow up to 26 seconds for the first reply while
+the receiver switches out of relay mode. If a tracker does not return complete
+firmware information, wake it and use Refresh. A missing reply does not mean
+the tracker lacks OTA support.
+
+If a tracker does not confirm that it started an update, the updater does not
+send firmware data to that batch or start the next batch. For receiver updates,
+an activation request is not proof of installation. If completion is unconfirmed,
+reconnect and check the running firmware version before retrying.
 
 ## Contributing
 

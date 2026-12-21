@@ -164,6 +164,163 @@ const RECEIVER_STATIC_MAP = {
   'nrf52840dk/nrf52840': ['nRF52840dk_Receiver'],
 };
 
+// ── Static Bootloader Board Map ─────────────────────────────────────
+// Explicit many-to-one mapping from Zephyr boardTarget (or board/soc prefix)
+// to Adafruit_nRF52_Bootloader board directory and accepted UF2 Board-IDs.
+const BOOTLOADER_BOARD_MAP = {
+  'promicro_uf2/nrf52840': {
+    board: 'slimenrf_promicro',
+    chip: 'nrf52840',
+    boardIds: ['nRF52840-SlimeNRFTracker-ProMicro'],
+  },
+  'styria_mini_uf2/nrf52840/spi': {
+    board: 'slimenrf_tracker_styria_mini',
+    chip: 'nrf52840',
+    boardIds: ['slimevr-styria-mini'],
+  },
+  'styria_r1_uf2/nrf52840': {
+    board: 'slimenrf_receiver_styria_r1',
+    chip: 'nrf52840',
+    boardIds: ['slimevr-styria-receiver-r1'],
+  },
+  'aerorx_r1_uf2/nrf52840': {
+    board: 'slimenrf_receiver_aerorx_r1',
+    chip: 'nrf52840',
+    boardIds: ['slimevr-aerorx-receiver-r1'],
+  },
+  'aero_tracker_uf2/nrf52840': {
+    board: 'slimenrf_tracker_aerotracker',
+    chip: 'nrf52840',
+    boardIds: ['slimevr-tracker-aerotracker'],
+  },
+  'foxsnacklite_uf2/nrf52840': {
+    board: 'foxsnacklitev2_nrf52840',
+    chip: 'nrf52840',
+    boardIds: ['FoxSnackLite-v2'],
+  },
+  'foxsnacklitev3_uf2/nrf52840': {
+    board: 'foxsnackv3_nrf52840',
+    chip: 'nrf52840',
+    boardIds: ['FoxSnack-v3'],
+  },
+  'foxdongleneo_uf2/nrf52840': {
+    board: 'foxdongleneo_nrf52840',
+    chip: 'nrf52840',
+    boardIds: ['FoxDongleNEO-v1'],
+  },
+  'etee_dongle_uf2/nrf52840': {
+    board: 'slimenrf_receiver_eteedongle',
+    chip: 'nrf52840',
+    boardIds: ['nRF52840-SlimeNRFReceiver-eteeDongle'],
+  },
+  'xiao_ble/nrf52840': {
+    board: 'xiao_nrf52840_ble',
+    chip: 'nrf52840',
+    boardIds: ['nRF52840-SeeedXiao-v1'],
+  },
+  'xiao_ble/nrf52840/sense': {
+    board: 'xiao_nrf52840_ble_sense',
+    chip: 'nrf52840',
+    boardIds: ['nRF52840-SeeedXiaoSense-v1'],
+  },
+  'sk_cheesecake_nrf_p00/nrf52840/uf2': {
+    board: 'sk_cheesecake_nrf_p00',
+    chip: 'nrf52840',
+    boardIds: ['nRF52840-SK-Cheesecake-P00'],
+  },
+  'sk_cheesecake_nrf_p10/nrf52840/uf2': {
+    board: 'sk_cheesecake_nrf_p10',
+    chip: 'nrf52840',
+    boardIds: ['nRF52840-SK-Cheesecake-P10'],
+  },
+  'sk_cheesecake_recv33/nrf52833/uf2': {
+    board: 'slimenrf_receiver_cheesecake_r33',
+    chip: 'nrf52833',
+    boardIds: ['nRF52833-sorakage-Cheesecake-R33'],
+  },
+  'slimenrf_r3/nrf52840/uf2': {
+    board: 'slimenrf_tracker_r3',
+    chip: 'nrf52840',
+    boardIds: ['nRF52840-SlimeNRFTracker-R3'],
+  },
+  'mochi_uf2/nrf52833': {
+    board: 'mochaelec_mochi',
+    chip: 'nrf52833',
+    boardIds: ['mochi'],
+  },
+  'kawazu_uf2/nrf52833': {
+    board: 'kawazu',
+    chip: 'nrf52833',
+    boardIds: ['Kawazu'],
+  },
+  'miro_uf2/nrf52833': {
+    board: 'spiro_miro',
+    chip: 'nrf52833',
+    boardIds: ['nRF52833-spiro-miro'],
+  },
+};
+
+export function bootloaderSpecForTarget(boardTarget) {
+  if (!boardTarget) return null;
+  if (BOOTLOADER_BOARD_MAP[boardTarget]) return BOOTLOADER_BOARD_MAP[boardTarget];
+  if (boardTarget.startsWith('promicro_uf2/nrf52840/')) {
+    return BOOTLOADER_BOARD_MAP['promicro_uf2/nrf52840'];
+  }
+  return null;
+}
+
+export function matchBootloaderAssetBoard(filename) {
+  if (!filename) return null;
+  const m = filename.match(/^(?:update-)?([a-z0-9_]+)_bootloader-/i);
+  return m ? m[1].toLowerCase() : null;
+}
+
+export function chipFromBoardTarget(boardTarget) {
+  if (!boardTarget) return null;
+  if (boardTarget.includes('nrf52840')) return 'nrf52840';
+  if (boardTarget.includes('nrf52833')) return 'nrf52833';
+  return null;
+}
+
+/**
+ * Evaluate bootloader OTA compatibility.
+ * Hard checks (purpose, Adafruit UF2 bootloader, chip match) always return
+ * `hard: true` so developerMode cannot bypass them.
+ */
+export function compareBootloaderTarget(role, boardTarget, deviceInfos, parsedBootloader) {
+  if (!parsedBootloader?.isBootloader) {
+    return { level: 'error', code: 'purpose-mismatch', hard: true };
+  }
+  const infos = Array.isArray(deviceInfos) ? deviceInfos.filter(Boolean) : (deviceInfos ? [deviceInfos] : []);
+  if (infos.length > 0 && infos.some((info) => info.bootloader !== 'adafruit_uf2')) {
+    return { level: 'error', code: 'bootloader-unsupported', hard: true };
+  }
+  const spec = bootloaderSpecForTarget(boardTarget);
+  const targetChip = chipFromBoardTarget(boardTarget) || spec?.chip || null;
+  if (!targetChip) {
+    return { level: 'error', code: 'chip-unknown', hard: true };
+  }
+  if (!parsedBootloader.bootloaderChip || targetChip !== parsedBootloader.bootloaderChip) {
+    return { level: 'error', code: 'chip-mismatch', hard: true, chip: parsedBootloader.bootloaderChip || 'unknown' };
+  }
+  if (spec) {
+    if (!spec.boardIds.includes(parsedBootloader.bootloaderBoardId)) {
+      return {
+        level: 'error',
+        code: 'bl-board-mismatch',
+        hard: false,
+        expected: spec.boardIds[0],
+        actual: parsedBootloader.bootloaderBoardId,
+      };
+    }
+    if (role === 'tracker' && targetChip === 'nrf52833') {
+      return { level: 'warning', code: 'bl-low-flash-warning', hard: false, exactBoardMatch: true };
+    }
+    return { level: 'ok', code: 'bl-exact', hard: false, exactBoardMatch: true };
+  }
+  return { level: 'warning', code: 'bl-board-unknown', hard: false };
+}
+
 // Merged runtime maps (static + online, static has priority)
 let _mergedMap = { ...STATIC_MAP };
 let _mergedReceiverMap = { ...RECEIVER_STATIC_MAP };

@@ -4,14 +4,13 @@
 import {
   REPORT_SIZE, HID_OTA_FW_INFO, HID_OTA_STATUS,
   OTA_STATUS_READY, OTA_STATUS_RECEIVING, OTA_STATUS_VERIFY_OK,
-  OTA_STATUS_VERIFY_FAIL, OTA_STATUS_COMPLETE, OTA_STATUS_ERROR,
-  OTA_STATUS_BOARD_MISMATCH, OTA_STATUS_SIZE_ERROR, OTA_STATUS_FLASH_ERROR,
-  TERMINAL_STATUSES, STATUS_NAMES,
+  OTA_STATUS_ACTIVATING, OTA_STATUS_COMPLETE, TERMINAL_STATUSES,
+  OTA_BEGIN_DETAIL_BUSY, OTA_BEGIN_DETAIL_DIRECT_REQUIRED,
   OTA_DATA_MAX_PAYLOAD, MAX_IN_FLIGHT, BURST_SIZE,
   RECEIVER_OTA_ID,
   buildQueryInfo, buildBegin, buildData, buildVerify,
   buildActivate, buildAbort,
-  parseSubReports, parseStatus, parseFwInfo,
+  parseStatus, parseFwInfo,
 } from './protocol.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -35,29 +34,54 @@ export class OTASession {
     this._reportHandlers = [];
     this._inputHandler = this._onInputReport.bind(this);
     this._aborted = false;
+    this._infoTail = Promise.resolve();
+    this._infoGeneration = 0;
+    this._cancelInfoWait = null;
+    this._updating = false;
+    this._destroyed = false;
     this._abortPromise = null;
-    this._abortTarget = 0xff;
+    this._abortTarget = null;
+    this._trackerAbortIds = new Set();
     device.addEventListener('inputreport', this._inputHandler);
   }
 
   beginUpdate() {
+    this._updating = true;
+    this._cancelInfoQueries();
     this._aborted = false;
     this._abortPromise = null;
-    this._abortTarget = 0xff;
+    this._abortTarget = null;
+    this._trackerAbortIds.clear();
     this._reportHandlers = [];
   }
 
+  endUpdate() {
+    this._updating = false;
+    this._aborted = false;
+    this._cancelInfoQueries();
+  }
+
   destroy() {
+    this._destroyed = true;
+    this._cancelInfoQueries();
     this.device.removeEventListener('inputreport', this._inputHandler);
     this._reportHandlers = [];
   }
 
   abort() {
     this._aborted = true;
-    // Notify the device even when a status waiter is currently sleeping.
-    if (!this._abortPromise) {
-      this._abortPromise = this._send(buildAbort(this._abortTarget)).catch(() => {});
-    }
+    this._cancelInfoQueries();
+    return this._abortPromise ??= (
+      this._abortTarget === null
+        ? this._abortOwnedTrackers()
+        : this._send(buildAbort(this._abortTarget))
+    ).catch(() => {});
+  }
+
+  _abortOwnedTrackers() {
+    const ids = [...this._trackerAbortIds];
+    this._trackerAbortIds.clear();
+    return Promise.all(ids.map((id) => this._send(buildAbort(id))));
   }
 
   _ensureActive() {
@@ -69,12 +93,13 @@ export class OTASession {
   _log(msg) { this.cb.onLog?.(msg); }
 
   _onInputReport(event) {
-    const dv = event.data;
-    const frame = new Uint8Array(dv.buffer.slice(dv.byteOffset, dv.byteOffset + dv.byteLength));
-    const subs = parseSubReports(frame);
-    for (const sub of subs) {
-      if (sub[0] >= 0xf0 && sub[0] <= 0xf7) {
-        for (const h of this._reportHandlers) h(sub);
+    if (this._reportHandlers.length === 0) return;
+    const { buffer, byteOffset, byteLength } = event.data;
+    const frame = new Uint8Array(buffer, byteOffset, Math.min(byteLength, REPORT_SIZE));
+    for (let offset = 0; offset < frame.length; offset += 16) {
+      if (frame[offset] >= 0xf0 && frame[offset] <= 0xf7) {
+        const sub = frame.subarray(offset, offset + 16);
+        for (const handler of this._reportHandlers) handler(sub);
       }
     }
   }
@@ -93,17 +118,66 @@ export class OTASession {
     await Promise.all(pkts.map(p => this.device.sendReport(0x00, p)));
   }
 
-  /** Collect OTA sub-reports matching `filter` until count or timeout. */
-  _collectReports(filter, { timeoutMs = 5000, count = Infinity } = {}) {
-    return new Promise((resolve) => {
-      const results = [];
-      const timer = setTimeout(() => { remove(); resolve(results); }, timeoutMs);
-      const remove = this._addHandler((r) => {
-        if (filter(r)) {
-          results.push(new Uint8Array(r));
-          if (results.length >= count) { clearTimeout(timer); remove(); resolve(results); }
+  _cancelInfoQueries() {
+    this._infoGeneration++;
+    this._cancelInfoWait?.();
+  }
+
+  _collectReports(trackerId, { timeoutMs, retryMs, isCurrent }) {
+    const request = buildQueryInfo(trackerId);
+    return new Promise((resolve, reject) => {
+      const chunks = new Array(6);
+      let receivedBase = 0;
+      let active = true;
+      let deadline;
+      let retry;
+      let chunk5Grace;
+      const finish = (error) => {
+        if (!active) return;
+        active = false;
+        clearTimeout(deadline);
+        clearTimeout(retry);
+        clearTimeout(chunk5Grace);
+        remove();
+        this._cancelInfoWait = null;
+        if (error) reject(error);
+        else resolve(isCurrent() && receivedBase === 5 ? parseFwInfo(chunks) : null);
+      };
+      const remove = this._addHandler((report) => {
+        if (!isCurrent()) { finish(); return; }
+        if (report.length !== 16 || report[0] !== HID_OTA_FW_INFO || report[1] !== trackerId) return;
+        const idx = report[2];
+        if (idx > 5 || chunks[idx]) return;
+        if (idx === 5) {
+          // Ignore a stray chunk 5 arriving before base chunks 0..4.
+          if (receivedBase === 0) return;
+          chunks[5] = report;
+          if (receivedBase === 5) finish();
+          return;
+        }
+        chunks[idx] = report;
+        if (++receivedBase === 1) {
+          clearTimeout(retry);
+          clearTimeout(deadline);
+          deadline = setTimeout(finish, 500);
+        }
+        if (receivedBase === 5) {
+          if (chunks[5]) finish();
+          else if (!chunk5Grace) chunk5Grace = setTimeout(finish, 50);
         }
       });
+      const send = async () => {
+        if (!isCurrent()) { finish(); return; }
+        try {
+          await this._send(request);
+          if (active && receivedBase === 0 && retryMs) retry = setTimeout(send, retryMs);
+        } catch (error) {
+          finish(error);
+        }
+      };
+      this._cancelInfoWait = finish;
+      deadline = setTimeout(finish, timeoutMs);
+      send();
     });
   }
 
@@ -147,119 +221,80 @@ export class OTASession {
 
   // ── Query Firmware Info ─────────────────────────────────────────
 
-  async queryInfo(trackerId, { timeoutMs = 5000 } = {}) {
-    await this._send(buildQueryInfo(trackerId));
+  queryInfo(trackerId, { preflight = false, isCurrent } = {}) {
+    const generation = this._infoGeneration;
+    const canQuery = () => generation === this._infoGeneration && !this._destroyed &&
+      !this._aborted && preflight === this._updating && (isCurrent?.() ?? true);
+    if (!canQuery()) return Promise.resolve(null);
 
-    const chunks = await this._collectReports(
-      (r) => r[0] === HID_OTA_FW_INFO && r[1] === trackerId,
-      { timeoutMs, count: 6 },
-    );
-
-    if (chunks.length === 0) return null;
-    if (chunks.length < 5) {
-      this._log(`Tracker ${trackerId}: only ${chunks.length}/6 info chunks received`);
-    }
-    return parseFwInfo(chunks);
+    const receiver = trackerId === RECEIVER_OTA_ID;
+    const query = this._infoTail.then(() => canQuery() ? this._collectReports(trackerId, {
+      timeoutMs: receiver ? 5000 : 26000,
+      retryMs: receiver ? 0 : 1500,
+      isCurrent: canQuery,
+    }) : null);
+    this._infoTail = query.catch(() => {});
+    return query;
   }
 
-  /**
-   * Query firmware info for multiple trackers with limited concurrency.
-   * Each tracker has its own timeout. Results stream via onResult callback.
-   * Returns { [trackerId]: parsedInfo | null }
-   */
-  async queryInfoBatch(trackerIds, { onResult, maxParallel = 4, perTimeout = 5000 } = {}) {
-    if (trackerIds.length === 0) return {};
-
-    const results = {};
-
-    const queryOne = async (tid) => {
-      await this._send(buildQueryInfo(tid));
-      const chunks = await this._collectReports(
-        (r) => r[0] === HID_OTA_FW_INFO && r[1] === tid,
-        { timeoutMs: perTimeout, count: 6 },
-      );
-      const info = chunks.length > 0 ? parseFwInfo(chunks) : null;
-      if (chunks.length > 0 && chunks.length < 5) {
-        this._log(`Tracker ${tid}: only ${chunks.length}/6 info chunks received`);
-      }
-      results[tid] = info;
-      if (onResult) onResult(tid, info);
-    };
-
-    // Sliding window with concurrency limit
-    const queue = [...trackerIds];
-    const active = new Set();
-    let idx = 0;
-
-    while (idx < queue.length || active.size > 0) {
-      while (active.size < maxParallel && idx < queue.length) {
-        const tid = queue[idx++];
-        const p = queryOne(tid).finally(() => active.delete(p));
-        active.add(p);
-        if (active.size < maxParallel && idx < queue.length) {
-          await sleep(150); // stagger sends within a batch
-        }
-      }
-      if (active.size > 0) {
-        await Promise.race(active);
-      }
-    }
-
-    return results;
-  }
-
-  async _waitForMultiStatus(trackerIds, expected, timeoutMs,
-                            resendCb = null, resendIntervalMs = 3000, sendFirst = false) {
+  async _waitForMultiStatus(trackerIds, accepts, timeoutMs, send, resendIntervalMs = 3000) {
     const results = {};
     const pending = new Set(trackerIds);
+    const sent = new Set();
+    const owned = new Set(trackerIds.filter((id) => this._trackerAbortIds.has(id)));
     const deadline = performance.now() + timeoutMs;
-    let nextResend = resendCb ? performance.now() + (sendFirst ? 0 : resendIntervalMs) : Infinity;
-    let resendCount = 0;
+    let nextSend = 0;
+    let attempts = 0;
 
     const remove = this._addHandler((report) => {
-      if (this._aborted) return;
-      if (report[0] === HID_OTA_STATUS && pending.has(report[1])) {
-        const st = parseStatus(report);
-        if (st && expected.has(st.status)) {
-          results[st.trackerId] = st;
-          pending.delete(st.trackerId);
-        }
-      }
+      if (report[0] !== HID_OTA_STATUS) return;
+      const tid = report[1];
+      const wasSent = sent.has(tid);
+      if (!wasSent && !owned.has(tid)) return;
+      const st = parseStatus(report);
+      if (!st) return;
+      const terminal = st.beginDetail !== OTA_BEGIN_DETAIL_BUSY && TERMINAL_STATUSES.has(st.status);
+      if (!wasSent && !terminal) return;
+      if (!pending.has(tid) && (!terminal || TERMINAL_STATUSES.has(results[tid].status))) return;
+      if (!accepts(st, terminal)) return;
+      results[tid] = st;
+      pending.delete(tid);
     });
 
     try {
       while (pending.size > 0 && performance.now() < deadline) {
-        if (this._aborted) throw new Error('Aborted');
+        this._ensureActive();
 
-        // Periodic resend
-        if (resendCb && performance.now() >= nextResend) {
-          resendCount++;
+        if (performance.now() >= nextSend) {
+          if (attempts > 0) {
+            this._log(`  (retry #${attempts} for tracker${pending.size > 1 ? 's' : ''} ${[...pending].sort().join(', ')})`);
+          }
+          attempts++;
           for (const tid of pending) {
             this._ensureActive();
-            await resendCb(tid);
+            // A report can arrive before sendReport resolves.
+            sent.add(tid);
+            await send(tid);
             await sleep(50);
           }
-          if (!sendFirst || resendCount > 1) {
-            this._log(`  (retry #${resendCount - (sendFirst ? 1 : 0)} for tracker${pending.size > 1 ? 's' : ''} ${[...pending].sort().join(', ')})`);
-          }
-          nextResend = performance.now() + resendIntervalMs;
+          nextSend = performance.now() + resendIntervalMs;
         }
 
-        await sleep(100);
+        if (pending.size > 0) await sleep(100);
       }
+      this._ensureActive();
+      return results;
     } finally {
       remove();
     }
-    return results;
   }
 
   // ── Stream Data ─────────────────────────────────────────────────
 
-  async _streamData(activeIds, firmware, totalPackets) {
+  async _streamData(activeIds, firmware, totalPackets, terminal) {
     const imageSize = firmware.data.length;
     let nextSeq = 0;
     const trkSeq = Object.fromEntries(activeIds.map((id) => [id, 0]));
-    const failedIds = new Set();
     let warmup = true;
     const t0 = performance.now();
 
@@ -268,18 +303,13 @@ export class OTASession {
       const tid = report[1];
       if (!(tid in trkSeq)) return;
       const st = parseStatus(report);
-      if (!st) return;
-      if (TERMINAL_STATUSES.has(st.status)) {
-        this._log(`Tracker ${tid}: ${st.statusName}`);
-        this.cb.onTrackerStatus?.(tid, st.statusName);
-        failedIds.add(tid);
-        return;
-      }
+      if (!st || terminal.has(tid)) return;
+      if (st.status !== OTA_STATUS_READY && st.status !== OTA_STATUS_RECEIVING) return;
       trkSeq[tid] = st.nextSeq;
       if (warmup && st.nextSeq > 0) warmup = false;
     });
 
-    const alive = () => activeIds.filter((t) => !failedIds.has(t));
+    const alive = () => activeIds.filter((t) => !terminal.has(t));
     const minSeq = () => Math.min(...alive().map((t) => trkSeq[t] ?? 0));
 
     let lastProgressTime = 0;
@@ -304,12 +334,12 @@ export class OTASession {
       outer:
       while (attempt < maxAttempts && performance.now() < overallDeadline) {
         if (this._aborted) throw new Error('Aborted');
-        if (alive().length === 0) { this._log('All trackers failed.'); return false; }
+        if (alive().length === 0) { this._log('All trackers failed.'); return []; }
 
         // ── Streaming phase ───────────────────────────────────
         while (nextSeq < totalPackets && performance.now() < overallDeadline) {
           if (this._aborted) throw new Error('Aborted');
-          if (alive().length === 0) return false;
+          if (alive().length === 0) return [];
 
           const consumed = minSeq();
           const inFlight = nextSeq - consumed;
@@ -343,7 +373,7 @@ export class OTASession {
 
         while (performance.now() < gapDeadline) {
           if (this._aborted) throw new Error('Aborted');
-          if (alive().length === 0) return false;
+          if (alive().length === 0) return [];
 
           const consumed = minSeq();
           if (consumed >= totalPackets) break outer;
@@ -377,12 +407,14 @@ export class OTASession {
 
       const elapsed = (performance.now() - t0) / 1000;
       const perTracker = imageSize / elapsed / 1024;
-      const nActive = alive().length;
+      const streamedIds = alive();
+      if (streamedIds.length === 0) return [];
+      const nActive = streamedIds.length;
       this._log(
         `Transfer complete: ${(imageSize / 1024).toFixed(1)} KB in ${elapsed.toFixed(1)}s ` +
         `(${perTracker.toFixed(1)} KB/s per tracker, ${(perTracker * nActive).toFixed(1)} KB/s total)`
       );
-      return alive().length > 0;
+      return streamedIds;
 
     } finally {
       remove();
@@ -392,55 +424,96 @@ export class OTASession {
   // ── Full Update Flow ────────────────────────────────────────────
 
   /**
-   * Perform OTA update for a batch of trackers with the same firmware.
-   * Returns true only if every requested tracker reports COMPLETE.
+   * Return true only if all requested trackers complete. Unconfirmed BEGIN
+   * throws: these targets may still be admitted to the receiver's shared ring.
    */
   async performUpdate(trackerIds, firmware, boardTarget) {
     this._ensureActive();
-    this._abortPromise = null;
-    this._abortTarget = 0xff;
+    if (firmware?.isBootloader && trackerIds.length !== 1) {
+      throw new Error('Bootloader OTA must run one tracker at a time (parallel=1)');
+    }
+    const terminal = new Map();
+    const remove = this._addHandler((report) => {
+      if (report[0] !== HID_OTA_STATUS || !this._trackerAbortIds.has(report[1])) return;
+      const st = parseStatus(report);
+      if (!st || st.beginDetail === OTA_BEGIN_DETAIL_BUSY || !TERMINAL_STATUSES.has(st.status)) return;
+      this._trackerAbortIds.delete(st.trackerId);
+      terminal.set(st.trackerId, st);
+      this._log(`Tracker ${st.trackerId}: ${st.statusName}`);
+      this.cb.onTrackerStatus?.(st.trackerId, st.statusName);
+    });
+
+    try {
+      const ok = await this._performTrackerBatch(trackerIds, firmware, boardTarget, terminal);
+      await this._abortOwnedTrackers();
+      this._ensureActive();
+      return ok;
+    } catch (e) {
+      await this._abortPromise;
+      await this._abortOwnedTrackers().catch(() => {});
+      throw e;
+    } finally {
+      remove();
+    }
+  }
+
+  async _performTrackerBatch(trackerIds, firmware, boardTarget, terminal) {
     const totalPackets = Math.ceil(firmware.data.length / OTA_DATA_MAX_PAYLOAD);
     const imageSize = firmware.data.length;
 
     this._log(`\n${'═'.repeat(50)}`);
-    this._log(`ESB OTA Update — ${trackerIds.length} tracker(s): ${trackerIds.join(', ')}`);
+    if (firmware.isBootloader) {
+      this._log(`ESB OTA Bootloader Update — ${trackerIds.length} tracker(s): ${trackerIds.join(', ')}`);
+      this._log(`Bootloader ID: ${firmware.bootloaderBoardId} (${firmware.bootloaderChip})`);
+    } else {
+      this._log(`ESB OTA Update — ${trackerIds.length} tracker(s): ${trackerIds.join(', ')}`);
+    }
     this._log(`Board: ${boardTarget}  Size: ${(imageSize / 1024).toFixed(1)} KB  CRC: 0x${firmware.crc32.toString(16).toUpperCase().padStart(8, '0')}`);
     this._log(`${'═'.repeat(50)}`);
 
     // ── Step 1: BEGIN ─────────────────────────────────────────
     this.cb.onPhase?.('begin', 1);
     this._log(`[1/4] Sending BEGIN to ${trackerIds.length} tracker(s)…`);
-    for (const tid of trackerIds) {
-      this._ensureActive();
-      await this._send(buildBegin(tid, imageSize, firmware.crc32,
-        totalPackets, boardTarget, firmware.baseAddress));
-      await sleep(50);
-    }
-
-    const readyExpected = new Set([
-      OTA_STATUS_READY, OTA_STATUS_RECEIVING,
-      OTA_STATUS_BOARD_MISMATCH, OTA_STATUS_SIZE_ERROR, OTA_STATUS_ERROR,
-    ]);
-
+    const busy = new Set();
+    const busyAttempt = new Set();
     const readyResults = await this._waitForMultiStatus(
-      trackerIds, readyExpected, 15_000,
-      async (tid) => {
-        await this._send(buildBegin(tid, imageSize, firmware.crc32,
+      trackerIds, (st, isTerminal) => {
+        const tid = st.trackerId;
+        if (st.beginDetail === OTA_BEGIN_DETAIL_BUSY) {
+          busyAttempt.add(tid);
+          if (!busy.has(tid)) this._log(`  Tracker ${tid}: BEGIN busy (retrying)`);
+          busy.add(tid);
+          return false;
+        }
+        if (busyAttempt.has(tid)) return false;
+        // COMPLETE without a preceding admission belongs to an earlier OTA.
+        if (isTerminal) return st.status !== OTA_STATUS_COMPLETE || terminal.has(tid);
+        if ((st.status !== OTA_STATUS_READY && st.status !== OTA_STATUS_RECEIVING) ||
+            st.nextSeq !== 0 || st.bytesWritten !== 0) return false;
+        this._trackerAbortIds.add(tid);
+        return true;
+      }, 15_000,
+      (tid) => {
+        busyAttempt.delete(tid);
+        return this._send(buildBegin(tid, imageSize, firmware.crc32,
           totalPackets, boardTarget, firmware.baseAddress));
       },
-      3000,
     );
 
     const activeIds = [];
+    const unresolved = [];
     for (const tid of trackerIds) {
       const st = readyResults[tid];
       if (!st) {
-        this._log(`  Tracker ${tid}: No response (skipping)`);
-        this.cb.onTrackerStatus?.(tid, 'No Response');
-      } else if (TERMINAL_STATUSES.has(st.status) ||
-                 (st.status !== OTA_STATUS_READY && st.status !== OTA_STATUS_RECEIVING)) {
-        this._log(`  Tracker ${tid}: Rejected (${st.statusName})`);
-        this.cb.onTrackerStatus?.(tid, st.statusName);
+        const status = busy.has(tid) ? 'Busy' : 'No Response';
+        this._log(`  Tracker ${tid}: ${status}`);
+        this.cb.onTrackerStatus?.(tid, status);
+        unresolved.push(tid);
+      } else if (TERMINAL_STATUSES.has(st.status)) {
+        const status = st.beginDetail === OTA_BEGIN_DETAIL_DIRECT_REQUIRED
+          ? 'Direct Link Required' : st.statusName;
+        this._log(`  Tracker ${tid}: Rejected (${status})`);
+        this.cb.onTrackerStatus?.(tid, status);
       } else {
         this._log(`  Tracker ${tid}: Ready`);
         this.cb.onTrackerStatus?.(tid, 'Ready');
@@ -448,9 +521,12 @@ export class OTASession {
       }
     }
 
+    if (unresolved.length > 0) {
+      throw new Error(`Unconfirmed BEGIN for tracker(s) ${unresolved.join(', ')}; not sending firmware data.`);
+    }
+
     if (activeIds.length === 0) {
       this._log('Error: No trackers ready for update.');
-      await this._send(buildAbort(0xff));
       return false;
     }
 
@@ -460,11 +536,8 @@ export class OTASession {
 
     for (const tid of activeIds) this.cb.onTrackerStatus?.(tid, 'Receiving');
     this._ensureActive();
-    const streamOk = await this._streamData(activeIds, firmware, totalPackets);
-    if (!streamOk) {
-      await this._send(buildAbort(0xff));
-      return false;
-    }
+    const streamedIds = await this._streamData(activeIds, firmware, totalPackets, terminal);
+    if (streamedIds.length === 0) return false;
 
     // ── Step 3: Verify CRC32 ──────────────────────────────────
     this._ensureActive();
@@ -472,23 +545,20 @@ export class OTASession {
     this._log('[3/4] Requesting CRC32 verification…');
     await sleep(500);
 
-    for (const tid of activeIds) {
-      this._ensureActive();
-      await this._send(buildVerify(tid));
-      await sleep(50);
-    }
-    for (const tid of activeIds) this.cb.onTrackerStatus?.(tid, 'Verifying');
-    const verifyExpected = new Set([OTA_STATUS_VERIFY_OK, OTA_STATUS_VERIFY_FAIL, OTA_STATUS_ERROR]);
+    const verifyIds = streamedIds.filter((tid) => !terminal.has(tid));
     const verifyResults = await this._waitForMultiStatus(
-      activeIds, verifyExpected, 30_000,
-      async (tid) => { await this._send(buildVerify(tid)); },
-      3000,
+      verifyIds, (st, terminal) => st.status === OTA_STATUS_VERIFY_OK || terminal, 30_000,
+      (tid) => {
+        this.cb.onTrackerStatus?.(tid, 'Verifying');
+        this._ensureActive();
+        return this._send(buildVerify(tid));
+      },
     );
 
     this._ensureActive();
     const verifiedIds = [];
-    for (const tid of activeIds) {
-      const st = verifyResults[tid];
+    for (const tid of verifyIds) {
+      const st = terminal.get(tid) ?? verifyResults[tid];
       if (!st) {
         this._log(`  Tracker ${tid}: No verification response`);
         this.cb.onTrackerStatus?.(tid, 'Verify Timeout');
@@ -504,7 +574,6 @@ export class OTASession {
 
     if (verifiedIds.length === 0) {
       this._log('Error: No trackers passed verification.');
-      await this._send(buildAbort(0xff));
       return false;
     }
 
@@ -513,15 +582,14 @@ export class OTASession {
     this.cb.onPhase?.('activate', 4);
     this._log(`[4/4] Activating firmware on ${verifiedIds.length} tracker(s)…`);
 
-    for (const tid of verifiedIds) this.cb.onTrackerStatus?.(tid, 'Activating');
-
-    // Listen before ACTIVATE: legacy RAM engines can finish and reboot inside
-    // the former 50 ms send delay, with no later COMPLETE retransmission.
-    const actExpected = new Set([OTA_STATUS_COMPLETE, OTA_STATUS_ERROR, OTA_STATUS_FLASH_ERROR]);
+    // Legacy RAM engines can finish and reboot before sendReport resolves.
     const actResults = await this._waitForMultiStatus(
-      verifiedIds, actExpected, 15_000,
-      async (tid) => { await this._send(buildActivate(tid)); },
-      3000, true,
+      verifiedIds, (_st, terminal) => terminal, 15_000,
+      (tid) => {
+        this.cb.onTrackerStatus?.(tid, 'Activating');
+        this._ensureActive();
+        return this._send(buildActivate(tid));
+      },
     );
     this._ensureActive();
 
@@ -541,7 +609,6 @@ export class OTASession {
       }
     }
 
-    await this._send(buildAbort(0xff));
     return ok === trackerIds.length;
   }
 
@@ -550,161 +617,201 @@ export class OTASession {
   /**
    * Query firmware info from the receiver itself.
    */
-  async queryReceiverInfo({ timeoutMs = 5000 } = {}) {
-    return this.queryInfo(RECEIVER_OTA_ID, { timeoutMs });
+  queryReceiverInfo(options) {
+    return this.queryInfo(RECEIVER_OTA_ID, options);
   }
 
   /**
    * Perform OTA update on the receiver itself.
    * Simpler than tracker OTA: direct HID, no ring buffer / ESB relay.
    *
-   * Callbacks: same as performUpdate, plus the receiver shows as
-   * trackerId = RECEIVER_OTA_ID (0xFE) in status callbacks.
+   * Returns 'complete', 'accepted', 'noAck', or 'failed'. COMPLETE
+   * confirms the device's OTA result, not a boot into the new image.
    */
   async performReceiverUpdate(firmware, boardTarget) {
     this._ensureActive();
     this._abortTarget = RECEIVER_OTA_ID;
-    const totalPackets = Math.ceil(firmware.data.length / OTA_DATA_MAX_PAYLOAD);
-    const imageSize = firmware.data.length;
     const tid = RECEIVER_OTA_ID;
+    try {
+      const imageSize = firmware.data.length;
+      const totalPackets = Math.ceil(imageSize / OTA_DATA_MAX_PAYLOAD);
 
-    this._log(`\n${'═'.repeat(50)}`);
-    this._log(`Receiver Self-OTA Update`);
-    this._log(`Board: ${boardTarget}  Size: ${(imageSize / 1024).toFixed(1)} KB  CRC: 0x${firmware.crc32.toString(16).toUpperCase().padStart(8, '0')}`);
-    this._log(`${'═'.repeat(50)}`);
+      this._log(`\n${'═'.repeat(50)}`);
+      if (firmware.isBootloader) {
+        this._log('Receiver Self-OTA Bootloader Update');
+        this._log(`Bootloader ID: ${firmware.bootloaderBoardId} (${firmware.bootloaderChip})`);
+      } else {
+        this._log('Receiver Self-OTA Update');
+      }
+      this._log(`Board: ${boardTarget}  Size: ${(imageSize / 1024).toFixed(1)} KB  CRC: 0x${firmware.crc32.toString(16).toUpperCase().padStart(8, '0')}`);
+      this._log(`${'═'.repeat(50)}`);
 
-    // ── Step 1: BEGIN ─────────────────────────────────────────
-    this.cb.onPhase?.('begin', 1);
-    this._log('[1/4] Sending BEGIN to receiver…');
+      this.cb.onPhase?.('begin', 1);
+      this._log('[1/4] Sending BEGIN to receiver…');
+      const begin = buildBegin(tid, imageSize, firmware.crc32,
+        totalPackets, boardTarget, firmware.baseAddress);
+      const readyResults = await this._waitForMultiStatus(
+        [tid], (st) => st.status === OTA_STATUS_READY || st.status === OTA_STATUS_RECEIVING ||
+          TERMINAL_STATUSES.has(st.status) || st.beginDetail === OTA_BEGIN_DETAIL_BUSY,
+        10_000, () => this._send(begin),
+      );
 
-    this._ensureActive();
-    await this._send(buildBegin(tid, imageSize, firmware.crc32,
-      totalPackets, boardTarget, firmware.baseAddress));
-    const readyExpected = new Set([
-      OTA_STATUS_READY, OTA_STATUS_RECEIVING,
-      OTA_STATUS_BOARD_MISMATCH, OTA_STATUS_SIZE_ERROR, OTA_STATUS_ERROR,
-    ]);
+      const st = readyResults[tid];
+      if (!st) {
+        this._log('Error: No response from receiver');
+        return 'failed';
+      }
+      if (st.beginDetail === OTA_BEGIN_DETAIL_BUSY) {
+        this._log('Error: Receiver has an unfinished OTA session; clearing it — please confirm and retry.');
+        this.cb.onTrackerStatus?.(tid, 'Busy (Cleared)');
+        await this._send(buildAbort(tid)).catch(() => {});
+        return 'failed';
+      }
+      if (st.status !== OTA_STATUS_READY && st.status !== OTA_STATUS_RECEIVING) {
+        this._log(`Error: Receiver rejected OTA (${st.statusName})`);
+        this.cb.onTrackerStatus?.(tid, st.statusName);
+        return 'failed';
+      }
+      if (st.nextSeq !== 0 || st.bytesWritten !== 0) {
+        this._log(
+          `Error: Receiver returned an unfinished OTA session (seq=${st.nextSeq}, bytes=${st.bytesWritten}); ` +
+          'clearing it — please confirm and retry.'
+        );
+        this.cb.onTrackerStatus?.(tid, 'Stale Session (Cleared)');
+        await this._send(buildAbort(tid)).catch(() => {});
+        return 'failed';
+      }
+      this._log('  Receiver ready');
+      this.cb.onTrackerStatus?.(tid, 'Ready');
 
-    const readyResults = await this._waitForMultiStatus(
-      [tid], readyExpected, 10_000,
-      async () => {
-        await this._send(buildBegin(tid, imageSize, firmware.crc32,
-          totalPackets, boardTarget, firmware.baseAddress));
-      },
-      3000,
-    );
+      this._ensureActive();
+      this.cb.onPhase?.('stream', 2);
+      this._log('[2/4] Streaming firmware to receiver…');
+      this.cb.onTrackerStatus?.(tid, 'Receiving');
 
-    const st = readyResults[tid];
-    if (!st) {
-      this._log('Error: No response from receiver');
-      return false;
-    }
-    if (st.status !== OTA_STATUS_READY && st.status !== OTA_STATUS_RECEIVING) {
-      this._log(`Error: Receiver rejected OTA (${st.statusName})`);
-      this.cb.onTrackerStatus?.(tid, st.statusName);
-      return false;
-    }
-    this._log('  Receiver ready');
-    this.cb.onTrackerStatus?.(tid, 'Ready');
-
-    // ── Step 2: Stream DATA (simple sequential) ───────────────
-    this._ensureActive();
-    this.cb.onPhase?.('stream', 2);
-    this._log('[2/4] Streaming firmware to receiver…');
-    this.cb.onTrackerStatus?.(tid, 'Receiving');
-
-    const t0 = performance.now();
-    let failed = false;
-    // Listen for error statuses during transfer
-    const remove = this._addHandler((report) => {
-      if (report[0] === HID_OTA_STATUS && report[1] === tid) {
-        const rSt = parseStatus(report);
-        if (rSt && TERMINAL_STATUSES.has(rSt.status)) {
-          this._log(`Receiver error: ${rSt.statusName}`);
-          this.cb.onTrackerStatus?.(tid, rSt.statusName);
-          failed = true;
+      const t0 = performance.now();
+      let failed = false;
+      const remove = this._addHandler((report) => {
+        if (report[0] === HID_OTA_STATUS && report[1] === tid) {
+          const rSt = parseStatus(report);
+          if (rSt && TERMINAL_STATUSES.has(rSt.status)) {
+            this._log(`Receiver error: ${rSt.statusName}`);
+            this.cb.onTrackerStatus?.(tid, rSt.statusName);
+            failed = true;
+          }
         }
+      });
+
+      try {
+        for (let seq = 0; seq < totalPackets; seq++) {
+          this._ensureActive();
+          if (failed) return 'failed';
+
+          const off = seq * OTA_DATA_MAX_PAYLOAD;
+          const chunk = firmware.data.subarray(off, off + OTA_DATA_MAX_PAYLOAD);
+          await this._send(buildData(tid, seq, chunk));
+
+          if ((seq + 1) % 20 === 0 || seq === totalPackets - 1) {
+            const elapsed = (performance.now() - t0) / 1000;
+            const bytesSent = Math.min((seq + 1) * OTA_DATA_MAX_PAYLOAD, imageSize);
+            const speed = elapsed > 0 ? bytesSent / elapsed / 1024 : 0;
+            this.cb.onProgress?.({
+              consumed: seq + 1,
+              total: totalPackets,
+              speed,
+              inFlight: 0,
+            });
+          }
+
+          if ((seq + 1) % 5 === 0) await sleep(1);
+        }
+      } finally {
+        remove();
+      }
+      if (failed) return 'failed';
+
+      this._ensureActive();
+      const elapsed = (performance.now() - t0) / 1000;
+      this._log(
+        `Transfer complete: ${(imageSize / 1024).toFixed(1)} KB in ${elapsed.toFixed(1)}s ` +
+        `(${(imageSize / elapsed / 1024).toFixed(1)} KB/s)`,
+      );
+      this.cb.onPhase?.('verify', 3);
+      this._log('[3/4] Requesting CRC32 verification…');
+      this.cb.onTrackerStatus?.(tid, 'Verifying');
+      const verify = buildVerify(tid);
+      const verifyResults = await this._waitForMultiStatus(
+        [tid], ({ status }) => status === OTA_STATUS_VERIFY_OK || TERMINAL_STATUSES.has(status),
+        30_000, () => this._send(verify),
+      );
+
+      this._ensureActive();
+      const vSt = verifyResults[tid];
+      if (vSt?.status !== OTA_STATUS_VERIFY_OK) {
+        if (vSt) {
+          this._log(`Verification FAILED (${vSt.statusName})`);
+          this.cb.onTrackerStatus?.(tid, vSt.statusName);
+        } else {
+          this._log('Error: No verification response from receiver');
+        }
+        await this._send(buildAbort(tid)).catch(() => {});
+        return 'failed';
+      }
+      this._log('  CRC32 verified ✓');
+      this.cb.onTrackerStatus?.(tid, 'Verified');
+
+      this.cb.onPhase?.('activate', 4);
+      this._log('[4/4] Activating new firmware…');
+      return await this._activateReceiver(tid);
+    } finally {
+      this._abortTarget = null;
+    }
+  }
+
+  async _activateReceiver(tid) {
+    this._ensureActive();
+    const hid = navigator.hid;
+    const deadline = performance.now() + 10_000;
+    let accepted = false;
+    let terminal;
+    let disconnected = false;
+
+    const onDisconnect = (event) => {
+      if (event.device === this.device) disconnected = true;
+    };
+    const remove = this._addHandler((report) => {
+      if (report[0] !== HID_OTA_STATUS || report[1] !== tid) return;
+      const st = parseStatus(report);
+      if (st?.status === OTA_STATUS_ACTIVATING) {
+        accepted = true;
+        this.cb.onTrackerStatus?.(tid, st.statusName);
+      } else if (st && TERMINAL_STATUSES.has(st.status)) {
+        terminal ??= st;
       }
     });
+    hid.addEventListener('disconnect', onDisconnect);
 
     try {
-      for (let seq = 0; seq < totalPackets; seq++) {
-        if (this._aborted) throw new Error('Aborted');
-        if (failed) return false;
-
-        const off = seq * OTA_DATA_MAX_PAYLOAD;
-        const chunk = firmware.data.subarray(off, off + OTA_DATA_MAX_PAYLOAD);
-        await this._send(buildData(tid, seq, chunk));
-
-        // Progress
-        if ((seq + 1) % 20 === 0 || seq === totalPackets - 1) {
-          const elapsed = (performance.now() - t0) / 1000;
-          const bytesSent = Math.min((seq + 1) * OTA_DATA_MAX_PAYLOAD, imageSize);
-          const speed = elapsed > 0 ? bytesSent / elapsed / 1024 : 0;
-          this.cb.onProgress?.({
-            consumed: seq + 1,
-            total: totalPackets,
-            speed,
-            inFlight: 0,
-          });
-        }
-
-        // Brief yield every packet for input reports
-        if ((seq + 1) % 5 === 0) await sleep(1);
+      // A reboot can interrupt sendReport after the command reached firmware.
+      this._send(buildActivate(tid)).catch((e) => {
+        this._log(`Receiver activation write error: ${e.message}`);
+      });
+      while (!terminal && !disconnected && performance.now() < deadline) {
+        this._ensureActive();
+        await sleep(100);
       }
+
+      if (terminal) {
+        this.cb.onTrackerStatus?.(tid, terminal.statusName);
+        if (terminal.status === OTA_STATUS_COMPLETE) return 'complete';
+        this._log(`Error: Receiver activation failed (${terminal.statusName})`);
+        return 'failed';
+      }
+      this._ensureActive();
+      return accepted ? 'accepted' : 'noAck';
     } finally {
+      hid.removeEventListener('disconnect', onDisconnect);
       remove();
     }
-
-    if (failed) return false;
-
-    this._ensureActive();
-    const elapsed = (performance.now() - t0) / 1000;
-    this._log(
-      `Transfer complete: ${(imageSize / 1024).toFixed(1)} KB in ${elapsed.toFixed(1)}s ` +
-      `(${(imageSize / elapsed / 1024).toFixed(1)} KB/s)`
-    );
-    await this._send(buildVerify(tid));
-    this.cb.onTrackerStatus?.(tid, 'Verifying');
-
-    const verifyExpected = new Set([OTA_STATUS_VERIFY_OK, OTA_STATUS_VERIFY_FAIL, OTA_STATUS_ERROR]);
-    const verifyResults = await this._waitForMultiStatus(
-      [tid], verifyExpected, 30_000,
-      async () => { await this._send(buildVerify(tid)); },
-      3000,
-    );
-
-    this._ensureActive();
-    const vSt = verifyResults[tid];
-    if (!vSt) {
-      this._log('Error: No verification response from receiver');
-      await this._send(buildAbort(tid));
-      return false;
-    }
-    if (vSt.status !== OTA_STATUS_VERIFY_OK) {
-      this._log(`Verification FAILED (${vSt.statusName})`);
-      this.cb.onTrackerStatus?.(tid, vSt.statusName);
-      await this._send(buildAbort(tid));
-      return false;
-    }
-    this._log('  CRC32 verified ✓');
-    this.cb.onTrackerStatus?.(tid, 'Verified');
-
-    // ── Step 4: Activate ──────────────────────────────────────
-    this._ensureActive();
-    this.cb.onPhase?.('activate', 4);
-    this._log('[4/4] Activating new firmware…');
-
-    await this._send(buildActivate(tid));
-    this.cb.onTrackerStatus?.(tid, 'Activating');
-
-    // Legacy receiver firmware resets without emitting COMPLETE before disconnect.
-    // Preserve the historical reconnect window, but aborts remain failures.
-    this._log('Receiver activation submitted; waiting for reconnect…');
-    await sleep(2000);
-    this._ensureActive();
-    this.cb.onTrackerStatus?.(tid, 'Reconnect Pending');
-    return true;
-
   }
 }

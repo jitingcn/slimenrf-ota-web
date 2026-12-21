@@ -53,6 +53,12 @@ export default {
     dfuOutcomeTimeout: 'DFU was written, but no command-entry response or device disconnect was observed. Bootloader entry is unconfirmed.',
     dfuRejected: 'Firmware rejected the DFU command',
     dfuError: 'DFU request error: {message}',
+    updateResult: {
+      complete: 'Receiver reported OTA completion. Reconnect and check its firmware version to confirm the new firmware is running.',
+      accepted: 'Receiver accepted activation, but did not confirm completion. Reconnect and check its firmware version.',
+      noAck: 'No receiver activation acknowledgement was received. Reconnect and check its firmware version before retrying.',
+      failed: 'Receiver OTA failed. Check the update log for details.',
+    },
     refresh: 'Refresh',
   },
 
@@ -64,8 +70,8 @@ export default {
     selectAll: 'Select All',
     deselect: 'Deselect',
     refreshInfo: 'Refresh info',
-    otaUnsupported: 'OTA Unsupported',
-    flashFirst: 'Flash via UF2/DFU first',
+    noResponse: 'No OTA response',
+    noResponseHint: 'Wake the tracker or move it closer to the receiver, then refresh.',
     scanning: 'Scanning for trackers…',
   },
 
@@ -73,6 +79,7 @@ export default {
   gh: {
     title: 'Download Firmwares from GitHub',
     releases: 'Releases',
+    bootloaders: 'Bootloaders',
     trackerCi: 'Tracker CI',
     receiverCi: 'Receiver CI',
     onlyMatched: 'Only Matched',
@@ -80,6 +87,7 @@ export default {
     selectReceiverCiBuild: '— Select a receiver CI build —',
     artifactsShown: 'artifact(s) shown',
     firmwaresShown: 'firmware(s) shown',
+    bootloadersShown: 'bootloader(s) shown',
     opensInTab: 'Opens in new tab (drop .zip to load)',
     releasesOpensInTab: 'Opens in new tab',
     loadingArtifacts: 'Loading artifacts…',
@@ -103,6 +111,10 @@ export default {
   // ── Firmware card ──────────────────────────────────────
   fw: {
     title: 'Firmware',
+    modeApplication: 'Application',
+    modeBootloader: 'Bootloader',
+    bootloaderBadge: 'Bootloader',
+    bootloaderModeWarning: 'Bootloader OTA mode: only bootloader-only update-*_nosd.uf2 or *_nosd.hex images can be flashed. Devices require Adafruit UF2 bootloader and ≥ 40 KiB free flash.',
     files: 'file(s)',
     dropHere: 'Drag & drop {uf2}, {hex}, or {zip} firmware file(s) here',
     chooseFiles: 'Choose Files',
@@ -120,6 +132,14 @@ export default {
     roleMismatch: 'Blocked: this is {role} firmware, not firmware for this device role.',
     targetMismatch: 'Blocked: firmware target {target} does not match this device target.',
     targetAmbiguous: 'Blocked: the filename matches more than one firmware role.',
+    purposeMismatch: 'Blocked: loaded file kind does not match the selected update mode.',
+    bootloaderUnsupported: 'Blocked: bootloader OTA requires a device running Adafruit UF2 bootloader.',
+    chipUnknown: 'Blocked: cannot determine target SoC chip from device board target.',
+    chipMismatch: 'Blocked: bootloader image is built for {chip}, which does not match this device chip.',
+    blTargetExact: 'Bootloader Board-ID ({boardId}) matches this device.',
+    blBoardMismatch: 'Blocked: bootloader Board-ID ({actual}) does not match expected board ({expected}).',
+    blBoardUnknown: 'Unmapped board target — firmware will verify Board-ID ({boardId}) on the device before flashing.',
+    blLowFlashWarning: 'nRF52833 trackers usually lack 40 KiB free staging flash and will be rejected by firmware at BEGIN.',
   },
 
   // ── Update card ────────────────────────────────────────
@@ -144,8 +164,11 @@ export default {
     dismiss: 'Dismiss',
     confirmTitle: 'Confirm firmware targets',
     confirmWarning: 'Review every device target and firmware file. Flashing the wrong target can make the device unusable until it is recovered over USB.',
+    confirmBootloaderTitle: 'Confirm Bootloader OTA Update',
+    confirmBootloaderWarning: 'Bootloader OTA updates the device bootloader via Nordic MBR. Ensure tracker battery is ≥ 30% and do not disconnect power during activation and reboot.',
     cancel: 'Cancel',
     confirmFlash: 'Targets are correct — flash',
+    confirmBootloaderFlash: 'Confirm Bootloader Flash',
   },
 
   // ── Serial DFU card ────────────────────────────────────

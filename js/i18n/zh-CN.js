@@ -53,6 +53,12 @@ export default {
     dfuOutcomeTimeout: '已写入 DFU，但未观察到命令执行响应或设备断开，无法确认是否进入引导程序。',
     dfuRejected: '固件拒绝了 DFU 命令',
     dfuError: 'DFU 请求出错：{message}',
+    updateResult: {
+      complete: '接收器已报告 OTA 完成。请重新连接并查看固件版本，确认新固件已运行。',
+      accepted: '接收器已接受激活请求，但未确认更新完成。请重新连接并查看固件版本。',
+      noAck: '未收到接收器的激活确认。重试前请重新连接并查看固件版本。',
+      failed: '接收器 OTA 失败。详情请查看更新日志。',
+    },
     refresh: '刷新',
   },
 
@@ -64,8 +70,8 @@ export default {
     selectAll: '全选',
     deselect: '取消选择',
     refreshInfo: '刷新信息',
-    otaUnsupported: '不支持OTA',
-    flashFirst: '请先通过 UF2/DFU 刷写',
+    noResponse: 'OTA 无响应',
+    noResponseHint: '唤醒追踪器或将其移近接收器，然后刷新。',
     scanning: '正在扫描追踪器…',
   },
 
@@ -73,6 +79,7 @@ export default {
   gh: {
     title: '从 GitHub 下载固件',
     releases: '发布版本',
+    bootloaders: '引导程序',
     trackerCi: '追踪器 CI',
     receiverCi: '接收器 CI',
     onlyMatched: '仅匹配',
@@ -80,6 +87,7 @@ export default {
     selectReceiverCiBuild: '— 选择接收器 CI 构建 —',
     artifactsShown: '个构件显示',
     firmwaresShown: '个固件显示',
+    bootloadersShown: '个引导程序显示',
     opensInTab: '将在新标签页打开（拖拽 .zip 文件加载）',
     releasesOpensInTab: '将在新标签页打开',
     loadingArtifacts: '正在加载构件…',
@@ -103,6 +111,10 @@ export default {
   // ── 固件卡片 ──────────────────────────────────────────
   fw: {
     title: '固件',
+    modeApplication: '应用固件',
+    modeBootloader: '引导程序',
+    bootloaderBadge: '引导程序',
+    bootloaderModeWarning: '引导程序 OTA 模式：仅支持刷写纯引导程序镜像（update-*_nosd.uf2 或 *_nosd.hex）。设备需运行 Adafruit UF2 引导程序且有 ≥ 40 KiB 剩余闪存空间。',
     files: '个文件',
     dropHere: '拖拽 {uf2}、{hex} 或 {zip} 固件文件到此处',
     chooseFiles: '选择文件',
@@ -120,6 +132,14 @@ export default {
     roleMismatch: '已阻止：这是{role}固件，不属于该设备角色。',
     targetMismatch: '已阻止：固件 target {target} 与设备 target 不匹配。',
     targetAmbiguous: '已阻止：文件名同时匹配多个固件角色。',
+    purposeMismatch: '已阻止：已加载文件类型与当前更新模式不匹配。',
+    bootloaderUnsupported: '已阻止：引导程序 OTA 仅支持运行 Adafruit UF2 引导程序的设备。',
+    chipUnknown: '已阻止：无法从设备板级目标确定 SoC 芯片型号。',
+    chipMismatch: '已阻止：引导程序镜像适用于 {chip}，与当前设备芯片不匹配。',
+    blTargetExact: '引导程序 Board-ID（{boardId}）与该设备匹配。',
+    blBoardMismatch: '已阻止：引导程序 Board-ID（{actual}）与预期板卡（{expected}）不匹配。',
+    blBoardUnknown: '未登记的板级目标 — 设备将在刷写前于本地校验 Board-ID（{boardId}）。',
+    blLowFlashWarning: 'nRF52833 追踪器通常没有 40 KiB 暂存闪存，固件会在 BEGIN 阶段安全拒绝。',
   },
 
   // ── 更新卡片 ──────────────────────────────────────────
@@ -144,8 +164,11 @@ export default {
     dismiss: '关闭',
     confirmTitle: '确认固件目标',
     confirmWarning: '请逐项核对设备 target 与固件文件。错误 target 可能导致设备必须通过 USB 恢复。',
+    confirmBootloaderTitle: '确认引导程序 OTA 更新',
+    confirmBootloaderWarning: '引导程序 OTA 将通过 Nordic MBR 写入设备引导程序。请确保追踪器电量 ≥ 30%，激活和重启期间切勿断电或拔出 USB。',
     cancel: '取消',
     confirmFlash: 'target 正确，开始刷写',
+    confirmBootloaderFlash: '确认刷写引导程序',
   },
 
   // ── 串口 DFU 卡片 ─────────────────────────────────────

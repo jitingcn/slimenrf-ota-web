@@ -12,13 +12,20 @@ import { unzipSync } from 'fflate';
 const OWNER = 'jitingcn';
 const TRACKER_REPO = 'SlimeVR-Tracker-nRF';
 const RECEIVER_REPO = 'SlimeVR-Tracker-nRF-Receiver';
+const BOOTLOADER_REPO = 'Adafruit_nRF52_Bootloader';
 const TRACKER_API_BASE = `https://api.github.com/repos/${OWNER}/${TRACKER_REPO}`;
 const RECEIVER_API_BASE = `https://api.github.com/repos/${OWNER}/${RECEIVER_REPO}`;
+const BOOTLOADER_API_BASE = `https://api.github.com/repos/${OWNER}/${BOOTLOADER_REPO}`;
 const TRACKER_NIGHTLY_LINK = `https://nightly.link/${OWNER}/${TRACKER_REPO}`;
 const RECEIVER_NIGHTLY_LINK = `https://nightly.link/${OWNER}/${RECEIVER_REPO}`;
 
-// Only show releases with tags that are numeric and ≥ this value (OTA-compatible)
-const MIN_RELEASE_TAG = 260527;
+// Only show OTA-compatible releases:
+// - CalVer tags (YY.MM.BUILD or YY.MM.BUILD-beta.N) from 26.5.0 onward
+// - Legacy YYMMDD tags ≥ 260527
+const MIN_LEGACY_RELEASE_TAG = 260527;
+const MIN_CALVER_YEAR = 26;
+const MIN_CALVER_MONTH = 5;
+const CALVER_TAG_RE = /^([1-9]\d)\.([1-9]|1[0-2])\.(0|[1-9]\d*)(?:-beta\.([1-9]\d*))?$/;
 // Only show tracker CI runs with run_number ≥ this value
 const MIN_RUN_NUMBER = 191;
 // Only show receiver CI runs with run_number ≥ this value
@@ -79,8 +86,28 @@ export async function isProxyAvailable() {
 // ── Release API ──────────────────────────────────────────────────────
 
 /**
+ * Check whether a GitHub release tag is OTA-compatible.
+ * Accepts DangoFBT-style CalVer tags (`YY.MM.BUILD` / `YY.MM.BUILD-beta.N`)
+ * from 26.5.0 onward and legacy 6-digit `YYMMDD` tags ≥ 260527.
+ */
+export function isOtaCompatibleReleaseTag(tagName) {
+  if (typeof tagName !== 'string') return false;
+  const calver = tagName.match(CALVER_TAG_RE);
+  if (calver) {
+    const year = parseInt(calver[1], 10);
+    const month = parseInt(calver[2], 10);
+    const build = parseInt(calver[3], 10);
+    if (build > 255) return false;
+    return year > MIN_CALVER_YEAR || (year === MIN_CALVER_YEAR && month >= MIN_CALVER_MONTH);
+  }
+  const legacy = tagName.match(/^(\d{6})/);
+  if (!legacy) return false;
+  return parseInt(legacy[1], 10) >= MIN_LEGACY_RELEASE_TAG;
+}
+
+/**
  * Fetch releases from GitHub API.
- * Filters to releases with numeric tags ≥ MIN_RELEASE_TAG.
+ * Filters to OTA-compatible CalVer and legacy releases.
  * Returns both tracker and receiver assets, tagged with `type`.
  * Returns: [{ tag, name, date, prerelease, assets: [{ name, size, downloadUrl, type }] }]
  */
@@ -90,12 +117,7 @@ export async function fetchReleases() {
   const data = await resp.json();
 
   return data
-    .filter((r) => {
-      const m = r.tag_name.match(/^(\d{6})/);
-      if (!m) return false;
-      const tag = parseInt(m[1], 10);
-      return tag >= MIN_RELEASE_TAG;
-    })
+    .filter((r) => isOtaCompatibleReleaseTag(r.tag_name))
     .map((r) => ({
       tag: r.tag_name,
       name: r.name || r.tag_name,
@@ -112,6 +134,35 @@ export async function fetchReleases() {
           size: a.size,
           downloadUrl: a.browser_download_url,
           type: a.name.toLowerCase().includes('receiver') ? 'receiver' : 'tracker',
+        })),
+    }))
+    .filter((r) => r.assets.length > 0);
+}
+
+/**
+ * Fetch bootloader releases from jitingcn/Adafruit_nRF52_Bootloader.
+ * Only exposes bootloader-only update-*_nosd.uf2 images suitable for OTA.
+ */
+export async function fetchBootloaderReleases() {
+  const resp = await githubApiFetch(`${BOOTLOADER_API_BASE}/releases?per_page=15`);
+  if (!resp.ok) throw new Error(`GitHub API error: ${resp.status}`);
+  const data = await resp.json();
+
+  return data
+    .filter((r) => !r.draft)
+    .map((r) => ({
+      tag: r.tag_name,
+      name: r.name || r.tag_name,
+      date: r.published_at,
+      prerelease: r.prerelease,
+      body: r.body || '',
+      assets: (r.assets || [])
+        .filter((a) => a.name.startsWith('update-') && a.name.endsWith('_nosd.uf2'))
+        .map((a) => ({
+          name: a.name,
+          size: a.size,
+          downloadUrl: a.browser_download_url,
+          type: 'bootloader',
         })),
     }))
     .filter((r) => r.assets.length > 0);
