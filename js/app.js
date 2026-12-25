@@ -4,7 +4,10 @@ import Alpine from 'alpinejs';
 import { OTASession } from './ota.js';
 import { parseUF2 } from './uf2.js';
 import { parseHex } from './hex.js';
-import { VID, PID, OTA_DATA_MAX_PAYLOAD, RECEIVER_OTA_ID } from './protocol.js';
+import {
+  VID, PID, MAIN_USAGE_PAGE, OTA_DATA_MAX_PAYLOAD, RECEIVER_OTA_ID,
+  isMainHidInterface,
+} from './protocol.js';
 import {
   bootloaderSpecForTarget,
   compareBootloaderTarget,
@@ -164,11 +167,19 @@ Alpine.data('otaApp', () => ({
         this._refreshPairedDevices();
       });
 
-      navigator.hid.addEventListener('connect', () => {
-        this._refreshPairedDevices();
+      navigator.hid.addEventListener('connect', (e) => {
+        if (e?.device && (
+          e.device.vendorId !== VID
+          || e.device.productId !== PID
+          || !isMainHidInterface(e.device)
+        )) {
+          return;
+        }
         // Auto-reconnect if we were previously connected and lost connection
         if (!this.connected && !this.connecting) {
           this._autoConnect();
+        } else {
+          this._refreshPairedDevices();
         }
       });
 
@@ -380,10 +391,8 @@ Alpine.data('otaApp', () => ({
     try {
       const all = await navigator.hid.getDevices();
       const matching = all.filter(
-        (d) => d.vendorId === VID && d.productId === PID
+        (d) => d.vendorId === VID && d.productId === PID && isMainHidInterface(d)
       );
-      // Deduplicate only when serial is available (same physical device may expose multiple HID collections)
-      // When serial is undefined, keep all entries (can't tell if same device)
       const seen = new Map();
       const result = [];
       for (const d of matching) {
@@ -470,9 +479,10 @@ Alpine.data('otaApp', () => ({
     if (!this.webHIDSupported) return;
     this.connecting = true;
     try {
-      const [device] = await navigator.hid.requestDevice({
-        filters: [{ vendorId: VID, productId: PID }],
+      const devices = await navigator.hid.requestDevice({
+        filters: [{ vendorId: VID, productId: PID, usagePage: MAIN_USAGE_PAGE }],
       });
+      const device = devices.find(isMainHidInterface);
       if (!device) { this.connecting = false; return; }
       await this._refreshPairedDevices();
       await this._openDevice(device);

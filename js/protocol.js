@@ -5,7 +5,15 @@
 
 export const VID = 0x1209;
 export const PID = 0x7690;
+export const MAIN_USAGE_PAGE = 0x01;
 export const REPORT_SIZE = 64;
+
+export function isMainHidInterface(device) {
+  if (!device) return false;
+  return device.collections?.length
+    ? device.collections.some((c) => c.usagePage === MAIN_USAGE_PAGE)
+    : true;
+}
 
 // ── HID OTA Report Types ────────────────────────────────────────────
 
